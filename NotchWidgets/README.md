@@ -12,11 +12,16 @@ App nativa para macOS que convierte el notch del MacBook en un panel de widgets,
 | **Apple Music** | Portada, canción, artista, álbum, barra de progreso y botones de anterior / reproducir-pausa / siguiente. Con el notch cerrado, mientras suena algo, muestra la portada a la izquierda y unas ondas animadas a la derecha. |
 | **Calendario** | El mes actual con el día de hoy en rojo. Las flechas ‹ › cambian de mes y el botón **Hoy** (o tocar el nombre del mes) vuelve al actual. Al cerrar el notch vuelve solo al mes actual. |
 | **Nota rápida** | Un bloc de texto que se guarda solo. |
-| **Música en la pantalla de bloqueo** | Cuando el Mac está bloqueado y suena algo en Música, aparece un reproductor grande con la portada, el progreso y los botones de anterior / reproducir-pausa / siguiente. Desaparece al desbloquear o si se detiene la música. |
+| **Música en la pantalla de bloqueo** | Cuando el Mac está bloqueado y suena algo en Música, aparece un reproductor con la portada, el progreso y los botones de anterior / reproducir-pausa / siguiente. Desaparece al desbloquear o si se detiene la música. |
+| **Pantalla completa y letra** | Al tocar la portada en la pantalla de bloqueo, el reproductor ocupa toda la pantalla, como en el iPhone: portada grande, fondo con la portada desenfocada, fecha y hora arriba y los controles abajo. El botón ❝ muestra la letra sincronizada junto a la portada, resaltando la línea que suena; tocar una línea salta a ese momento. Tocar la portada o el botón ↘↖ vuelve al reproductor pequeño. Mientras está a pantalla completa, la pantalla no se apaga. |
 
 ![Calendario en enero](vista-enero.png)
 
 ![Reproductor en la pantalla de bloqueo](vista-bloqueo.png)
+
+![Pantalla completa](vista-bloqueo-completa.png)
+
+![Letra sincronizada](vista-letra.png)
 
 Otros detalles:
 
@@ -61,6 +66,12 @@ macOS no ofrece una forma pública de dibujar sobre la pantalla de bloqueo. Notc
 
 Como es una API privada, una actualización de macOS puede romperla; en ese caso el reproductor simplemente no aparece y el resto de la app sigue funcionando.
 
+En pantalla completa, la ventana deja libre la franja inferior (230 pt), donde macOS muestra la foto de usuario y la contraseña, para que siempre se pueda desbloquear. Mientras está abierta, la app pide a macOS que no apague la pantalla (`IOPMAssertion` de tipo *PreventUserIdleDisplaySleep*) y lo suelta al volver al reproductor pequeño o al desbloquear.
+
+## Letra
+
+La letra viene de [LRCLIB](https://lrclib.net), un servicio gratuito y abierto de letras sincronizadas: la app le envía el título, el artista, el álbum y la duración de la canción. Si LRCLIB no la tiene, usa la letra guardada dentro de la canción en Música (sin sincronizar). Apple Music no comparte con otras apps las letras de su catálogo.
+
 ## Estructura
 
 ```
@@ -69,12 +80,16 @@ NotchWidgets/
 ├── Sources/
 │   ├── App.swift       # arranque, ventana del notch, detección del ratón, menú
 │   ├── Models.swift    # estado del notch y lectura de la batería
-│   ├── LockScreen.swift # reproductor en la pantalla de bloqueo (SkyLight)
+│   ├── LockScreen.swift # puente con SkyLight para dibujar sobre la pantalla de bloqueo
+│   ├── LockPlayer.swift # reproductor de la pantalla de bloqueo: tarjeta, pantalla completa y letra
+│   ├── Lyrics.swift    # descarga y sincronización de letras (LRCLIB)
 │   ├── Music.swift     # integración con Apple Music
 │   └── Views.swift     # forma del notch y widgets (SwiftUI)
 ├── vista-previa.png
 ├── vista-enero.png
-└── vista-bloqueo.png
+├── vista-bloqueo.png
+├── vista-bloqueo-completa.png
+└── vista-letra.png
 ```
 
 ## Modo de prueba
@@ -82,7 +97,9 @@ NotchWidgets/
 ```bash
 build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot salida.png
 NOTCH_MONTH=1 build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot enero.png
-NOTCH_LOCK=1 build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot bloqueo.png
+NOTCH_LOCK=compact build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot bloqueo.png
+NOTCH_LOCK=full    build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot completa.png
+NOTCH_LOCK=lyrics  build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot letra.png
 ```
 
-Dibuja el notch abierto en un PNG (con una canción de prueba) y sale, sin abrir la app. `NOTCH_MONTH` mueve el calendario esa cantidad de meses y `NOTCH_LOCK` dibuja el reproductor de la pantalla de bloqueo.
+Dibuja el notch abierto en un PNG (con una canción de prueba) y sale, sin abrir la app. `NOTCH_MONTH` mueve el calendario esa cantidad de meses y `NOTCH_LOCK` dibuja el reproductor de la pantalla de bloqueo (`compact`, `full` o `lyrics`) con una canción y una letra de prueba.
