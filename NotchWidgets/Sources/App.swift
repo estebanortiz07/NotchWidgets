@@ -230,23 +230,57 @@ private func snapshot(to path: String) {
     let music = MusicModel()
     music.title = "Canción de prueba"; music.artist = "Artista"; music.album = "Álbum"
     music.duration = 214; music.isPlaying = false
-    let lockMode = ProcessInfo.processInfo.environment["NOTCH_LOCK"] != nil
-    if lockMode {
-        // Portada de prueba: un degradado.
+    // NOTCH_LOCK = compact | full | lyrics → dibuja el reproductor de la pantalla de bloqueo.
+    let lockMode = ProcessInfo.processInfo.environment["NOTCH_LOCK"]
+    var root = AnyView(NotchRootView(model: model, music: music).background(Color(white: 0.55)))
+    var frameSize = size
+    if let lockMode {
         music.isPlaying = true
-        music.artwork = NSImage(size: NSSize(width: 300, height: 300), flipped: false) { r in
+        music.title = "Changes"; music.artist = "2Pac"; music.album = "Greatest Hits"; music.duration = 269
+        music.setPreviewPosition(41)
+        music.artwork = NSImage(size: NSSize(width: 600, height: 600), flipped: false) { r in
             NSGradient(colors: [.systemIndigo, .systemPink, .systemOrange])?.draw(in: r, angle: 45)
             return true
         }
+        let ui = LockUIState()
+        ui.isFull = lockMode != "compact" && lockMode != "1"
+        ui.showLyrics = lockMode == "lyrics"
+        let lyrics = LyricsModel()
+        lyrics.setPreview("""
+        [00:24.00] Come on, come on
+        [00:27.00] I see no changes, wake up in the morning and I ask myself
+        [00:31.00] Is life worth living, should I blast myself?
+        [00:35.00] I'm tired of bein' poor, and even worse I'm black
+        [00:39.00] My stomach hurts, so I'm lookin' for a purse to snatch
+        [00:43.00] Cops give a damn about a negro
+        [00:46.00] Pull the trigger, kill a—, he's a hero
+        [00:49.00] Give the crack to the kids, who the hell cares?
+        [00:52.00] One less hungry mouth on the welfare
+        """)
+        let screen = CGSize(width: 1470, height: 956)
+        frameSize = CGSize(width: screen.width, height: screen.height)
+        let wallpaper = LinearGradient(colors: [Color(red: 0.2, green: 0.3, blue: 0.4), Color(red: 0.4, green: 0.5, blue: 0.55)],
+                                       startPoint: .top, endPoint: .bottom)
+        root = AnyView(
+            ZStack(alignment: .top) {
+                wallpaper
+                // Imitación de la zona de contraseña de macOS, para ver cómo queda la franja libre.
+                VStack(spacing: 8) {
+                    Spacer()
+                    Circle().fill(.white.opacity(0.35)).frame(width: 64, height: 64)
+                    Text("Usuario").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                    Capsule().fill(.white.opacity(0.25)).frame(width: 190, height: 30)
+                        .overlay(Text("Introduce la contraseña").font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)))
+                    Spacer().frame(height: 60)
+                }
+                LockRootView(music: music, lyrics: lyrics, ui: ui, screenHeight: screen.height)
+                    .frame(width: screen.width, height: screen.height - LockLayout.bottomInset)
+            }
+            .frame(width: screen.width, height: screen.height, alignment: .top)
+        )
     }
-    let root: AnyView = lockMode
-        ? AnyView(LockMusicView(music: music).padding(40).background(
-            LinearGradient(colors: [Color(red: 0.2, green: 0.3, blue: 0.4), Color(red: 0.35, green: 0.45, blue: 0.5)],
-                           startPoint: .top, endPoint: .bottom)))
-        : AnyView(NotchRootView(model: model, music: music).background(Color(white: 0.55)))
     let host = NSHostingView(rootView: root)
-    host.frame = CGRect(origin: .zero, size: lockMode
-        ? CGSize(width: LockMusicView.size.width + 80, height: LockMusicView.size.height + 80) : size)
+    host.frame = CGRect(origin: .zero, size: frameSize)
     let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = host
     host.layoutSubtreeIfNeeded()

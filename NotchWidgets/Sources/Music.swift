@@ -121,6 +121,28 @@ final class MusicModel: ObservableObject {
     func next() { control("next track") }
     func previous() { control("previous track") }
 
+    /// Solo para el modo de prueba (--snapshot).
+    func setPreviewPosition(_ seconds: Double) { basePosition = seconds; baseDate = Date() }
+
+    /// Salta a un segundo de la canción (al tocar una línea de la letra).
+    func seek(to seconds: Double) {
+        guard isMusicRunning else { return }
+        run("tell application \"Music\" to set player position to \(String(format: "%.2f", seconds))")
+        basePosition = seconds; baseDate = Date()
+    }
+
+    /// Letra guardada dentro de la canción en Música (si la tiene).
+    func embeddedLyrics() -> String? {
+        guard isMusicRunning else { return nil }
+        return run("""
+        tell application "Music"
+            try
+                return lyrics of current track
+            end try
+        end tell
+        """)?.stringValue
+    }
+
     func openMusic() {
         if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleID) {
             NSWorkspace.shared.openApplication(at: url, configuration: .init())
