@@ -1,5 +1,7 @@
 import AppKit
 import SwiftUI
+import AVFoundation
+import CoreImage
 import ServiceManagement
 
 @main
@@ -11,19 +13,34 @@ struct NotchWidgetsMain {
             snapshot(to: CommandLine.arguments[i + 1])
             return
         }
+        // Prueba: `NotchWidgets --backdrop-test portada.jpg salida.png` dibuja las tres ventanas del fondo.
+        if let i = CommandLine.arguments.firstIndex(of: "--backdrop-test"), i + 2 < CommandLine.arguments.count {
+            backdropTest(still: CommandLine.arguments[i + 1], out: CommandLine.arguments[i + 2])
+            return
+        }
+        // Prueba: `NotchWidgets --motion-test URL salida.png` reproduce el video y guarda un cuadro.
+        if let i = CommandLine.arguments.firstIndex(of: "--motion-test"), i + 2 < CommandLine.arguments.count {
+            motionTest(url: CommandLine.arguments[i + 1], out: CommandLine.arguments[i + 2])
+            return
+        }
         // Prueba: `NotchWidgets --art-test "Artista" "Álbum" "Canción"` busca la portada y sale.
         if let i = CommandLine.arguments.firstIndex(of: "--art-test"), i + 3 < CommandLine.arguments.count {
             let args = CommandLine.arguments
             let model = AlbumArtModel()
             model.load(artist: args[i + 1], album: args[i + 2], title: args[i + 3])
             let deadline = Date().addingTimeInterval(20)
-            while Date() < deadline, model.hiRes == nil || (model.motionSquare == nil && Date() < deadline.addingTimeInterval(-12)) {
+            while Date() < deadline, model.hiRes == nil {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.2))
             }
-            RunLoop.main.run(until: Date().addingTimeInterval(1))
+            RunLoop.main.run(until: Date().addingTimeInterval(4))
             print("portada:", model.hiRes.map { "\(Int($0.size.width))x\(Int($0.size.height))" } ?? "no")
-            print("animada cuadrada:", model.motionSquare?.absoluteString ?? "no")
-            print("animada vertical:", model.motionTall?.absoluteString ?? "no")
+            print("animada:", model.motion?.absoluteString ?? "no")
+            print("cuadro fijo de la animada:", model.motionStill.map { "\($0.width)x\($0.height)" } ?? "no")
+            if let out = ProcessInfo.processInfo.environment["ART_OUT"], let still = model.motionStill,
+               let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out + ".still.jpg") as CFURL, "public.jpeg" as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, still, nil)
+                CGImageDestinationFinalize(dest)
+            }
             if let out = ProcessInfo.processInfo.environment["ART_OUT"], let img = model.hiRes,
                let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
                 try? rep.representation(using: .jpeg, properties: [:])?.write(to: URL(fileURLWithPath: out))
@@ -91,7 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        WallpaperSwap.restoreIfNeeded()
+        WallpaperSwap.restoreIfNeeded(wait: true)
     }
 
     // MARK: - Ventana
@@ -298,25 +315,39 @@ private func snapshot(to path: String) {
         [00:52.00] One less hungry mouth on the welfare
         """)
         let screen = CGSize(width: 1470, height: 956)
-        frameSize = CGSize(width: screen.width, height: screen.height)
-        let wallpaper = LinearGradient(colors: [Color(red: 0.2, green: 0.3, blue: 0.4), Color(red: 0.4, green: 0.5, blue: 0.55)],
-                                       startPoint: .top, endPoint: .bottom)
+        frameSize = screen
+        // Simula lo que se ve: el fondo de pantalla (la portada fija) y, encima, las ventanas
+        // con la misma imagen; con letra, el oscurecido solo donde hay ventanas (máscara).
+        let still = art.hiRes?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            ?? music.artwork?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let wall = Backdrop.composite(still: still, background: .black, screen: screen, scale: 1)
+        var scene = wall
+        if ui.isFull, ui.showLyrics, let wall, let dim = Backdrop.dim(screen: screen), let mask = Backdrop.mask(screen: screen),
+           let ctx = CGContext(data: nil, width: wall.width, height: wall.height, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+            let r = CGRect(x: 0, y: 0, width: wall.width, height: wall.height)
+            ctx.draw(wall, in: r)
+            ctx.saveGState(); ctx.clip(to: r, mask: mask); ctx.draw(dim, in: r); ctx.restoreGState()
+            scene = ctx.makeImage()
+        }
+        // NOTCH_DEBUG_HOLE=1 tiñe de rojo lo que tapan las ventanas, para ver el hueco.
+        if ProcessInfo.processInfo.environment["NOTCH_DEBUG_HOLE"] != nil, let base = scene, let mask = Backdrop.mask(screen: screen),
+           let ctx = CGContext(data: nil, width: base.width, height: base.height, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+            let r = CGRect(x: 0, y: 0, width: base.width, height: base.height)
+            ctx.draw(base, in: r)
+            ctx.saveGState(); ctx.clip(to: r, mask: mask); ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 0.35)); ctx.fill(r); ctx.restoreGState()
+            scene = ctx.makeImage()
+        }
         root = AnyView(
             ZStack(alignment: .top) {
-                wallpaper
-                // Imitación de la zona de contraseña de macOS, para ver cómo queda la franja libre.
-                VStack(spacing: 8) {
-                    Spacer()
-                    Circle().fill(.white.opacity(0.35)).frame(width: 64, height: 64)
-                    Text("Usuario").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
-                    Capsule().fill(.white.opacity(0.25)).frame(width: 190, height: 30)
-                        .overlay(Text("Introduce la contraseña").font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)))
-                    Spacer().frame(height: 60)
+                if ui.isFull, let scene {
+                    Image(decorative: scene, scale: 1).resizable()
+                } else {
+                    LinearGradient(colors: [Color(red: 0.2, green: 0.3, blue: 0.4), Color(red: 0.4, green: 0.5, blue: 0.55)],
+                                   startPoint: .top, endPoint: .bottom)
                 }
-                // La franja de abajo, como quedaría con la portada de fondo de pantalla.
-                if ui.isFull {
-                    CoverBackdrop(image: art.hiRes ?? music.artwork, size: screen, dimmed: ui.showLyrics)
-                }
+                // Imitación de la zona de contraseña de macOS.
                 VStack(spacing: 8) {
                     Spacer()
                     Circle().fill(.white.opacity(0.35)).frame(width: 64, height: 64)
@@ -325,19 +356,11 @@ private func snapshot(to path: String) {
                         .overlay(Text("Contraseña").font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)))
                     Spacer().frame(height: 60)
                 }
-                LockRootView(music: music, lyrics: lyrics, art: art, ui: ui, screenSize: screen)
+                LockRootView(music: music, lyrics: lyrics, art: art, ui: ui, motion: MotionPlayer(), screenSize: screen)
                     .frame(width: screen.width, height: screen.height - LockLayout.bottomInset)
             }
             .frame(width: screen.width, height: screen.height, alignment: .top)
         )
-    }
-    if lockMode != nil, let img = music.artwork {
-        // También dibuja el fondo de pantalla tal como lo genera la app (ImageRenderer).
-        let r = ImageRenderer(content: CoverBackdrop(image: img, size: CGSize(width: 1470, height: 956),
-                                                     dimmed: lockMode == "lyrics"))
-        if let wall = r.nsImage, let tiff = wall.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
-            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + ".wall.png"))
-        }
     }
     let host = NSHostingView(rootView: root)
     host.frame = CGRect(origin: .zero, size: frameSize)
@@ -348,4 +371,81 @@ private func snapshot(to path: String) {
     guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
     host.cacheDisplay(in: host.bounds, to: rep)
     try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+}
+
+// MARK: - Pruebas del fondo
+
+@MainActor
+private func backdropTest(still path: String, out: String) {
+    guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+          let still = CGImageSourceCreateImageAtIndex(src, 0, nil) else { print("sin imagen"); return }
+    let screen = CGSize(width: 1470, height: 956)
+    let dimmed = ProcessInfo.processInfo.environment["DIM"] != nil
+    let player = AVPlayer()
+    let mask = Backdrop.mask(screen: screen), shade = Backdrop.shade(screen: screen), dim = Backdrop.dim(screen: screen)
+    let regions = Backdrop.regions(in: screen)
+    guard let wall = Backdrop.composite(still: still, background: .black, screen: screen, scale: 1),
+          let ctx = CGContext(data: nil, width: Int(screen.width), height: Int(screen.height), bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return }
+    // Fondo de pantalla (lo que se ve en el hueco)…
+    ctx.draw(wall, in: CGRect(origin: .zero, size: screen))
+    // …y encima, cada ventana en su sitio. Con TINT=1 las ventanas usan una imagen roja para ver los bordes.
+    let tint = ProcessInfo.processInfo.environment["TINT"] != nil
+    let red: CGImage? = {
+        let c = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        c.setFillColor(CGColor(red: 0.9, green: 0.1, blue: 0.1, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        return c.makeImage()
+    }()
+    for region in [regions.main, regions.left, regions.right] {
+        let v = BackdropView(region: region, screen: screen, scale: 1, player: player, mask: mask, shade: shade, dim: dim)
+        v.setStill(tint ? red : still, background: .black, animated: false)
+        v.setVisible(true)
+        v.setDimmed(dimmed)
+        v.layer?.sublayers?.first?.removeAllAnimations()
+        v.layer?.sublayers?.first?.sublayers?.forEach { $0.removeAllAnimations() }
+        ctx.saveGState()
+        ctx.translateBy(x: region.minX, y: region.minY)
+        v.layer?.render(in: ctx)
+        ctx.restoreGState()
+    }
+    guard let img = ctx.makeImage(),
+          let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out) as CFURL, "public.png" as CFString, 1, nil) else { return }
+    CGImageDestinationAddImage(dest, img, nil)
+    CGImageDestinationFinalize(dest)
+    print("listo")
+}
+
+@MainActor
+private func motionTest(url: String, out: String) {
+    guard let u = URL(string: url) else { return }
+    let motion = MotionPlayer()
+    motion.set(url: u)
+    motion.setPlaying(true)
+    let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+    var attached: AVPlayerItem?
+    let start = Date()
+    var readyAt: Double?
+    while Date().timeIntervalSince(start) < 25 {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        if let item = motion.player.currentItem, item !== attached { item.add(output); attached = item }
+        if readyAt == nil, motion.isReady { readyAt = Date().timeIntervalSince(start) }
+        if motion.player.currentTime().seconds > 3 { break }
+    }
+    print("listo para mostrar en:", readyAt.map { String(format: "%.1f s", $0) } ?? "nunca")
+    print("tiempo reproducido:", String(format: "%.1f s", motion.player.currentTime().seconds))
+    print("tamaño del video:", motion.player.currentItem?.presentationSize ?? .zero)
+    let t = output.itemTime(forHostTime: CACurrentMediaTime())
+    if let buf = output.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) {
+        let ci = CIImage(cvPixelBuffer: buf)
+        if let cg = CIContext().createCGImage(ci, from: ci.extent),
+           let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out) as CFURL, "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(dest, cg, nil)
+            CGImageDestinationFinalize(dest)
+            print("cuadro guardado")
+        }
+    } else {
+        print("no se pudo leer un cuadro")
+    }
 }

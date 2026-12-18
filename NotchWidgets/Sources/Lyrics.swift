@@ -22,7 +22,7 @@ final class LyricsModel: ObservableObject {
     private var task: Task<Void, Never>?
 
     func load(title: String, artist: String, album: String, duration: Double,
-              embedded: @escaping () -> String?) {
+              embedded: @escaping @Sendable () -> String?) {
         let key = "\(title)|\(artist)"
         guard !title.isEmpty, key != currentKey else { return }
         currentKey = key
@@ -40,7 +40,8 @@ final class LyricsModel: ObservableObject {
             if let found {
                 self.cache[key] = found
                 self.apply(found.lines, synced: found.synced)
-            } else if let text = embedded(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            } else if let text = await Task.detached(operation: { embedded() }).value,
+                      !Task.isCancelled, self.currentKey == key, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let plain = Self.plainLines(text)
                 self.cache[key] = (plain, false)
                 self.apply(plain, synced: false)

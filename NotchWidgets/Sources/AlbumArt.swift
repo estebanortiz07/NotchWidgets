@@ -12,17 +12,18 @@ import AVFoundation
 @MainActor
 final class AlbumArtModel: ObservableObject {
     @Published private(set) var hiRes: NSImage?
-    @Published private(set) var motionSquare: URL?
-    @Published private(set) var motionTall: URL?
+    /// Video de la portada animada (HLS) y un cuadro fijo del mismo video, con el mismo encuadre.
+    @Published private(set) var motion: URL?
+    @Published private(set) var motionStill: CGImage?
 
     private var currentKey = ""
     private var cache: [String: Result] = [:]
     private var task: Task<Void, Never>?
 
-    struct Result {
+    struct Result: @unchecked Sendable {
         var hiRes: NSImage?
-        var square: URL?
-        var tall: URL?
+        var motion: URL?
+        var motionStill: CGImage?
     }
 
     func load(artist: String, album: String, title: String) {
@@ -31,7 +32,7 @@ final class AlbumArtModel: ObservableObject {
         currentKey = key
         task?.cancel()
         if let hit = cache[key] { apply(hit); return }
-        hiRes = nil; motionSquare = nil; motionTall = nil
+        apply(Result())
 
         task = Task { [weak self] in
             let result = await Self.fetch(artist: artist, album: album, title: title)
@@ -46,11 +47,13 @@ final class AlbumArtModel: ObservableObject {
 
     func clear() {
         currentKey = ""; task?.cancel()
-        hiRes = nil; motionSquare = nil; motionTall = nil
+        apply(Result())
     }
 
     private func apply(_ r: Result) {
-        hiRes = r.hiRes; motionSquare = r.square; motionTall = r.tall
+        if hiRes !== r.hiRes { hiRes = r.hiRes }
+        if motion != r.motion { motion = r.motion }
+        if motionStill !== r.motionStill { motionStill = r.motionStill }
     }
 
     // MARK: - Red
@@ -82,8 +85,15 @@ final class AlbumArtModel: ObservableObject {
                          forHTTPHeaderField: "User-Agent")
             if let (data, _) = try? await URLSession.shared.data(for: req),
                let html = String(data: data, encoding: .utf8) {
-                result.square = motionURL(in: html, key: "motionDetailSquare")
-                result.tall = motionURL(in: html, key: "motionDetailTall")
+                // En una pantalla horizontal encaja mejor el video cuadrado que el vertical.
+                if let m = motionInfo(in: html, key: "motionDetailSquare") ?? motionInfo(in: html, key: "motionDetailTall") {
+                    result.motion = m.video
+                    if let stillURL = m.still,
+                       let (data, _) = try? await URLSession.shared.data(from: stillURL),
+                       let src = CGImageSourceCreateWithData(data as CFData, nil) {
+                        result.motionStill = CGImageSourceCreateImageAtIndex(src, 0, nil)
+                    }
+                }
             }
         }
         return result
@@ -119,80 +129,128 @@ final class AlbumArtModel: ObservableObject {
         return nil
     }
 
-    /// Primera URL .m3u8 que aparece después de la clave en la página.
-    private nonisolated static func motionURL(in html: String, key: String) -> URL? {
-        guard let start = html.range(of: "\"\(key)\"") else { return nil }
-        let rest = html[start.upperBound...]
-        guard let end = rest.range(of: ".m3u8") else { return nil }
-        // Retrocede hasta el inicio de la URL.
-        let head = rest[..<end.upperBound]
-        guard let http = head.range(of: "https://", options: .backwards) else { return nil }
-        let raw = String(head[http.lowerBound...]).replacingOccurrences(of: "\\u002F", with: "/")
-        // Evita tomar una URL de otro bloque muy lejano.
-        guard head.distance(from: head.startIndex, to: http.lowerBound) < 4000 else { return nil }
-        return URL(string: raw)
+    /// Lee el bloque `"motionDetailSquare": { "previewFrame": {...}, "video": "...m3u8" }` de la página.
+    nonisolated static func motionInfo(in html: String, key: String) -> (video: URL, still: URL?)? {
+        guard let keyRange = html.range(of: "\"\(key)\":") else { return nil }
+        // Recorre llaves (saltando las que estén dentro de textos) hasta cerrar el objeto.
+        var depth = 0, inString = false, escaped = false
+        var start: String.Index?
+        var end: String.Index?
+        var i = keyRange.upperBound
+        var steps = 0
+        while i < html.endIndex, steps < 20_000 {
+            let c = html[i]
+            if inString {
+                if escaped { escaped = false } else if c == "\\" { escaped = true } else if c == "\"" { inString = false }
+            } else if c == "\"" {
+                inString = true
+            } else if c == "{" {
+                if depth == 0 { start = i }
+                depth += 1
+            } else if c == "}" {
+                depth -= 1
+                if depth == 0 { end = html.index(after: i); break }
+            }
+            i = html.index(after: i); steps += 1
+        }
+        guard let start, let end,
+              let obj = try? JSONSerialization.jsonObject(with: Data(html[start..<end].utf8)) as? [String: Any],
+              let videoString = obj["video"] as? String, let video = URL(string: videoString) else { return nil }
+        var still: URL?
+        if let frame = obj["previewFrame"] as? [String: Any], let template = frame["url"] as? String {
+            // Mismo encuadre que el video, a máximo 3000 px de ancho.
+            let fw = frame["width"] as? Int ?? 3000, fh = frame["height"] as? Int ?? 3000
+            let w = min(fw, 3000), h = fh * w / max(fw, 1)
+            still = URL(string: template
+                .replacingOccurrences(of: "{w}", with: "\(w)")
+                .replacingOccurrences(of: "{h}", with: "\(h)")
+                .replacingOccurrences(of: "{f}", with: "jpg"))
+        }
+        return (video, still)
     }
 }
 
 // MARK: - Video en bucle
 
-/// Reproduce la portada animada: sin sonido, en bucle, llenando su marco.
-struct LoopingVideoView: NSViewRepresentable {
-    let url: URL
+/// Un solo reproductor para la portada animada. Varias capas (las ventanas del fondo y la
+/// portada pequeña junto a la letra) lo muestran a la vez, así que siempre van sincronizadas
+/// y abrir o cerrar la letra no vuelve a cargar el video.
+@MainActor
+final class MotionPlayer: ObservableObject {
+    let player = AVQueuePlayer()
+    /// true cuando ya hay imagen del video para mostrar.
+    @Published private(set) var isReady = false
+    private(set) var url: URL?
+    private var looper: AVPlayerLooper?
+    private var statusObservation: NSKeyValueObservation?
+    private var wantsPlay = false
 
-    func makeNSView(context: Context) -> PlayerContainer {
-        let v = PlayerContainer()
-        v.play(url)
+    init() {
+        player.isMuted = true
+        player.preventsDisplaySleepDuringVideoPlayback = false
+        player.automaticallyWaitsToMinimizeStalling = true
+    }
+
+    func set(url newURL: URL?) {
+        guard newURL != url else { return }
+        url = newURL
+        isReady = false
+        statusObservation = nil
+        looper?.disableLooping()
+        looper = nil
+        player.removeAllItems()
+        guard let newURL else { return }
+
+        let item = AVPlayerItem(url: newURL)
+        item.preferredForwardBufferDuration = 4
+        looper = AVPlayerLooper(player: player, templateItem: item)
+        statusObservation = player.observe(\.currentItem?.status, options: [.initial, .new]) { [weak self] p, _ in
+            let ready = p.currentItem?.status == .readyToPlay
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.url == newURL, ready, !self.isReady else { return }
+                    // Un instante extra para que la primera imagen ya esté decodificada.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        if self.url == newURL { self.isReady = true }
+                    }
+                }
+            }
+        }
+        if wantsPlay { player.play() }
+    }
+
+    func setPlaying(_ on: Bool) {
+        wantsPlay = on
+        if on { player.play() } else { player.pause() }
+    }
+}
+
+/// La portada animada dentro de SwiftUI (la pequeña, junto a la letra).
+struct MotionArtworkView: NSViewRepresentable {
+    @ObservedObject var motion: MotionPlayer
+    var cornerRadius: CGFloat = 22
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        let layer = AVPlayerLayer(player: motion.player)
+        layer.videoGravity = .resizeAspectFill
+        layer.cornerRadius = cornerRadius
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = true
+        layer.opacity = motion.isReady ? 1 : 0
+        v.layer = layer          // primero la capa y luego wantsLayer: la vista "hospeda" la capa
+        v.wantsLayer = true
         return v
     }
 
-    func updateNSView(_ v: PlayerContainer, context: Context) {
-        if v.currentURL != url { v.play(url) }
-    }
-
-    static func dismantleNSView(_ v: PlayerContainer, coordinator: ()) { v.stop() }
-
-    final class PlayerContainer: NSView {
-        private let playerLayer = AVPlayerLayer()
-        private var player: AVQueuePlayer?
-        private var looper: AVPlayerLooper?
-        private(set) var currentURL: URL?
-
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            wantsLayer = true
-            layer = CALayer()
-            playerLayer.videoGravity = .resizeAspectFill
-            layer?.addSublayer(playerLayer)
-        }
-        required init?(coder: NSCoder) { fatalError() }
-
-        override func layout() {
-            super.layout()
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            playerLayer.frame = bounds
-            CATransaction.commit()
-        }
-
-        func play(_ url: URL) {
-            stop()
-            currentURL = url
-            let item = AVPlayerItem(url: url)
-            let p = AVQueuePlayer()
-            p.isMuted = true
-            p.preventsDisplaySleepDuringVideoPlayback = false
-            looper = AVPlayerLooper(player: p, templateItem: item)
-            playerLayer.player = p
-            player = p
-            p.play()
-        }
-
-        func stop() {
-            player?.pause()
-            looper = nil
-            player = nil
-            playerLayer.player = nil
-            currentURL = nil
+    func updateNSView(_ v: NSView, context: Context) {
+        guard let layer = v.layer as? AVPlayerLayer else { return }
+        let target: Float = motion.isReady ? 1 : 0
+        if layer.opacity != target {
+            let anim = CABasicAnimation(keyPath: "opacity")
+            anim.fromValue = layer.opacity; anim.toValue = target; anim.duration = 0.5
+            layer.add(anim, forKey: "fade")
+            layer.opacity = target
         }
     }
 }

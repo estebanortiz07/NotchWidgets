@@ -1,0 +1,245 @@
+import AppKit
+import AVFoundation
+import QuartzCore
+
+// MARK: - Geometría y dibujo del fondo
+
+/// El fondo a pantalla completa (portada fija + video + degradados) se dibuja con Core Animation
+/// en tres ventanas que rodean la zona de la foto de usuario y la contraseña de macOS:
+///
+///     ┌──────────────────────────────┐
+///     │           ventana            │
+///     │          principal           │
+///     ├─────────┬────────┬───────────┤
+///     │izquierda│ hueco  │  derecha  │   ← el hueco nunca se tapa: ahí están la foto
+///     └─────────┴────────┴───────────┘     y la contraseña, encima del fondo de pantalla
+///
+/// En el hueco se ve el fondo de pantalla, que la app cambia por la misma imagen fija
+/// (`composite`). Las ventanas se desvanecen al acercarse al hueco, así que el video se mueve
+/// en toda la pantalla y solo se queda quieto justo detrás de la contraseña.
+enum Backdrop {
+    /// Zona que se deja libre para la foto, el nombre y la contraseña.
+    static let holeSize = CGSize(width: 460, height: 230)
+    /// Distancia en la que el video se funde con el fondo de pantalla alrededor del hueco.
+    static let feather: CGFloat = 90
+
+    /// Hueco en coordenadas de la pantalla (origen abajo a la izquierda).
+    static func holeRect(in screen: CGSize) -> CGRect {
+        CGRect(x: ((screen.width - holeSize.width) / 2).rounded(), y: 0,
+               width: holeSize.width, height: holeSize.height)
+    }
+
+    /// Las tres ventanas, en coordenadas de la pantalla (origen abajo a la izquierda).
+    static func regions(in screen: CGSize) -> (main: CGRect, left: CGRect, right: CGRect) {
+        let hole = holeRect(in: screen)
+        return (CGRect(x: 0, y: hole.maxY, width: screen.width, height: screen.height - hole.maxY),
+                CGRect(x: 0, y: 0, width: hole.minX, height: hole.maxY),
+                CGRect(x: hole.maxX, y: 0, width: screen.width - hole.maxX, height: hole.maxY))
+    }
+
+    /// Sombras arriba (para la hora) y abajo (para los controles): (posición desde arriba, opacidad).
+    static let shadeStops: [(CGFloat, CGFloat)] = [(0, 0.5), (0.3, 0), (0.55, 0), (1, 0.62)]
+
+    // MARK: Imágenes
+
+    /// Portada a toda pantalla + sombras. Es a la vez el fondo de pantalla y la capa fija de
+    /// las ventanas: así ambas son idénticas píxel a píxel.
+    nonisolated static func composite(still: CGImage?, background: CGColor, screen: CGSize, scale: CGFloat) -> CGImage? {
+        let w = Int(screen.width * scale), h = Int(screen.height * scale)
+        guard let ctx = context(w, h) else { return nil }
+        let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        ctx.setFillColor(background)
+        ctx.fill(bounds)
+        if let still {
+            ctx.interpolationQuality = .high
+            ctx.draw(still, in: aspectFill(CGSize(width: still.width, height: still.height), in: bounds))
+        }
+        drawShade(in: ctx, bounds: bounds)
+        return ctx.makeImage()
+    }
+
+    /// Solo las sombras (van encima del video).
+    nonisolated static func shade(screen: CGSize) -> CGImage? {
+        // Un degradado vertical: basta con 1 px de ancho.
+        let h = Int(screen.height)
+        guard let ctx = context(1, h) else { return nil }
+        drawShade(in: ctx, bounds: CGRect(x: 0, y: 0, width: 1, height: h))
+        return ctx.makeImage()
+    }
+
+    /// Oscurecido para leer la letra: fuerte arriba y en el centro, nada cerca del hueco
+    /// (ahí el fondo de pantalla no se oscurece y no se notaría la unión).
+    nonisolated static func dim(screen: CGSize) -> CGImage? {
+        let h = Int(screen.height)
+        guard let ctx = context(1, h) else { return nil }
+        let hole = holeSize.height
+        let fadeEnd = hole + feather * 0.4                 // desde abajo: aquí ya no oscurece
+        let fadeStart = min(screen.height, hole + feather + 190)
+        let stops: [(CGFloat, CGFloat)] = [
+            (0, 0.58),
+            (1 - fadeStart / screen.height, 0.58),
+            (1 - fadeEnd / screen.height, 0),
+            (1, 0),
+        ]
+        drawGradient(stops, in: ctx, bounds: CGRect(x: 0, y: 0, width: 1, height: h))
+        return ctx.makeImage()
+    }
+
+    /// Máscara de las ventanas: opaca en todas partes y transparente al llegar al hueco,
+    /// con un borde suave. Se calcula a 1/4 de resolución (es un degradado suave).
+    nonisolated static func mask(screen: CGSize) -> CGImage? {
+        let k: CGFloat = 4
+        let w = Int(screen.width / k), h = Int(screen.height / k)
+        let hole = holeRect(in: screen)
+        let radius: CGFloat = 70
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            // Fila 0 de la imagen = arriba de la pantalla.
+            let py = (CGFloat(h - 1 - y) + 0.5) * k
+            for x in 0..<w {
+                let px = (CGFloat(x) + 0.5) * k
+                let d = distanceOutside(px, py, hole: hole, radius: radius)
+                let t = min(max(d / feather, 0), 1)
+                let a = t * t * (3 - 2 * t)                // suavizado
+                let v = UInt8((a * 255).rounded())
+                let i = (y * w + x) * 4
+                pixels[i] = v; pixels[i + 1] = v; pixels[i + 2] = v; pixels[i + 3] = v
+            }
+        }
+        let data = Data(pixels) as CFData
+        guard let provider = CGDataProvider(data: data) else { return nil }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                       space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    /// Distancia desde un punto hasta el hueco (rectángulo redondeado arriba, abierto hacia abajo).
+    private nonisolated static func distanceOutside(_ x: CGFloat, _ y: CGFloat, hole: CGRect, radius: CGFloat) -> CGFloat {
+        // Se alarga hacia abajo para que no tenga esquinas redondeadas en el borde de la pantalla.
+        let r = CGRect(x: hole.minX, y: hole.minY - 400, width: hole.width, height: hole.height + 400)
+        let cx = r.midX, cy = r.midY
+        let qx = abs(x - cx) - (r.width / 2 - radius)
+        let qy = abs(y - cy) - (r.height / 2 - radius)
+        let outside = hypot(max(qx, 0), max(qy, 0))
+        let inside = min(max(qx, qy), 0)
+        return outside + inside - radius
+    }
+
+    nonisolated static func aspectFill(_ size: CGSize, in bounds: CGRect) -> CGRect {
+        let s = max(bounds.width / size.width, bounds.height / size.height)
+        let w = size.width * s, h = size.height * s
+        return CGRect(x: bounds.midX - w / 2, y: bounds.midY - h / 2, width: w, height: h)
+    }
+
+    private nonisolated static func context(_ w: Int, _ h: Int) -> CGContext? {
+        CGContext(data: nil, width: max(w, 1), height: max(h, 1), bitsPerComponent: 8, bytesPerRow: 0,
+                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    }
+
+    private nonisolated static func drawShade(in ctx: CGContext, bounds: CGRect) {
+        drawGradient(shadeStops, in: ctx, bounds: bounds)
+    }
+
+    /// Degradado negro vertical; `stops` van de arriba (0) a abajo (1).
+    private nonisolated static func drawGradient(_ stops: [(CGFloat, CGFloat)], in ctx: CGContext, bounds: CGRect) {
+        let colors = stops.map { CGColor(gray: 0, alpha: $0.1) } as CFArray
+        let locations = stops.map { $0.0 }
+        guard let g = CGGradient(colorsSpace: CGColorSpaceCreateDeviceGray(), colors: colors, locations: locations) else { return }
+        // En CoreGraphics el origen está abajo: "arriba" es maxY.
+        ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: bounds.maxY), end: CGPoint(x: 0, y: bounds.minY), options: [])
+    }
+}
+
+// MARK: - Vista con capas
+
+/// Dibuja su parte del fondo (`region`) con Core Animation: rápido y sin pasar por SwiftUI.
+@MainActor
+final class BackdropView: NSView {
+    private let content = CALayer()
+    private let stillLayer = CALayer()
+    private let videoLayer: AVPlayerLayer
+    private let shadeLayer = CALayer()
+    private let dimLayer = CALayer()
+    private let maskLayer = CALayer()
+
+    init(region: CGRect, screen: CGSize, scale: CGFloat, player: AVPlayer,
+         mask: CGImage?, shade: CGImage?, dim: CGImage?) {
+        videoLayer = AVPlayerLayer(player: player)
+        super.init(frame: CGRect(origin: .zero, size: region.size))
+        let root = CALayer()
+        layer = root
+        wantsLayer = true
+        root.masksToBounds = true
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // La capa "content" mide toda la pantalla y se desplaza: cada ventana muestra su parte.
+        content.frame = CGRect(x: -region.minX, y: -region.minY, width: screen.width, height: screen.height)
+        content.opacity = 0
+        content.backgroundColor = .black
+        root.addSublayer(content)
+
+        for l in [stillLayer, shadeLayer, dimLayer, maskLayer] {
+            l.frame = content.bounds
+            l.contentsGravity = .resize
+            l.contentsScale = scale
+        }
+        stillLayer.contentsGravity = .resizeAspectFill
+        videoLayer.frame = content.bounds
+        videoLayer.videoGravity = .resizeAspectFill
+        videoLayer.opacity = 0
+        shadeLayer.contents = shade
+        dimLayer.contents = dim
+        dimLayer.opacity = 0
+        maskLayer.contents = mask
+
+        content.addSublayer(stillLayer)
+        content.addSublayer(videoLayer)
+        content.addSublayer(shadeLayer)
+        content.addSublayer(dimLayer)
+        content.mask = maskLayer
+        CATransaction.commit()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Portada fija (debajo del video). Las sombras van siempre encima de ambas.
+    func setStill(_ image: CGImage?, background: CGColor, animated: Bool) {
+        if animated {
+            let t = CATransition()
+            t.type = .fade
+            t.duration = 0.6
+            stillLayer.add(t, forKey: "contents")
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        stillLayer.contents = image
+        content.backgroundColor = background
+        CATransaction.commit()
+    }
+
+    func setVideoVisible(_ on: Bool) {
+        fade(videoLayer, to: on ? 1 : 0, duration: 0.7)
+    }
+
+    func setDimmed(_ on: Bool) { fade(dimLayer, to: on ? 1 : 0, duration: 0.45) }
+
+    func setVisible(_ on: Bool) { fade(content, to: on ? 1 : 0, duration: on ? 0.5 : 0.4) }
+
+    private func fade(_ layer: CALayer, to value: Float, duration: CFTimeInterval) {
+        let from = layer.presentation()?.opacity ?? layer.opacity
+        guard from != value || layer.opacity != value else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = value
+        CATransaction.commit()
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = from
+        anim.toValue = value
+        anim.duration = duration
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(anim, forKey: "opacity")
+    }
+}
