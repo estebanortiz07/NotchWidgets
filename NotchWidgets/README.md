@@ -70,9 +70,11 @@ En pantalla completa, la ventana deja libre la franja inferior (230 pt), donde m
 
 ## Portada a toda pantalla y portadas animadas
 
-- **Detrás de la contraseña.** Ninguna ventana puede tapar la foto de usuario y la contraseña sin ocultarlas, pero macOS las dibuja sobre el fondo de pantalla. Por eso, mientras el reproductor está a pantalla completa, la app pone como fondo de pantalla la misma portada (con los mismos degradados) y la ventana encaja encima sin costuras. Al volver al reproductor pequeño, al desbloquear o al cerrar la app, devuelve el fondo original. Lo guarda antes de cambiarlo, así que si la app se cerrara de golpe, lo restaura la próxima vez que se abra. Se puede desactivar en el menú.
+- **Toda la pantalla se mueve.** El fondo lo dibujan tres ventanas con Core Animation: una arriba (con los controles) y dos abajo, a los lados de la foto de usuario y la contraseña. Las tres muestran el mismo video, del mismo reproductor, así que van perfectamente sincronizadas. Solo queda libre un recuadro detrás de la foto y la contraseña (las ventanas no pueden taparlas sin ocultarlas), y el video se difumina al llegar a él.
+- **Detrás de la contraseña.** macOS dibuja la foto y la contraseña sobre el fondo de pantalla, así que, mientras el reproductor está a pantalla completa, la app pone de fondo la misma portada fija con las mismas sombras (dibujada píxel a píxel igual que las ventanas, sin costuras). Al volver al reproductor pequeño, al desbloquear o al cerrar la app, devuelve el fondo original. Lo guarda antes de cambiarlo, así que si la app se cerrara de golpe, lo restaura la próxima vez que se abra. Se puede desactivar en el menú.
+- **Transiciones fluidas.** El fondo de pantalla se prepara en segundo plano en cuanto se conoce la portada, y abrir o cerrar la letra no lo cambia: solo oscurece el video con un degradado. Las consultas a Música (AppleScript) también van en segundo plano, para no frenar las animaciones.
 - **Portada en alta resolución.** La de la app Música suele ser pequeña; la app busca el álbum en la API pública de búsqueda de iTunes y descarga la portada a 2000×2000.
-- **Portadas animadas.** La página pública del álbum en music.apple.com incluye los videos de la portada animada (`motionDetailSquare` / `motionDetailTall`, en HLS). Si el álbum tiene, se reproduce sin sonido y en bucle a toda pantalla. No es una API oficial: si Apple cambia su página, se muestra la portada fija.
+- **Portadas animadas.** La página pública del álbum en music.apple.com incluye los videos de la portada animada (`motionDetailSquare` / `motionDetailTall`, en HLS) y un cuadro fijo de cada uno. Si el álbum tiene, el video se reproduce sin sonido y en bucle a toda pantalla, y el cuadro fijo (con el mismo encuadre) es el que va detrás de la contraseña. No es una API oficial: si Apple cambia su página, se muestra la portada fija.
 
 ## Letra
 
@@ -90,6 +92,7 @@ NotchWidgets/
 │   ├── LockPlayer.swift # reproductor de la pantalla de bloqueo: tarjeta, pantalla completa y letra
 │   ├── Lyrics.swift    # descarga y sincronización de letras (LRCLIB)
 │   ├── AlbumArt.swift  # portada en alta resolución y portada animada (iTunes / Apple Music)
+│   ├── Backdrop.swift  # fondo a pantalla completa con Core Animation (tres ventanas y el hueco)
 │   ├── Wallpaper.swift # pone y restaura el fondo de pantalla
 │   ├── Music.swift     # integración con Apple Music
 │   └── Views.swift     # forma del notch y widgets (SwiftUI)
@@ -109,6 +112,8 @@ NOTCH_LOCK=compact build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot
 NOTCH_LOCK=full    build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot completa.png
 NOTCH_LOCK=lyrics  build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot letra.png
 build/NotchWidgets.app/Contents/MacOS/NotchWidgets --art-test "Feid" "FERXXOCALIPSIS" "Luna"
+build/NotchWidgets.app/Contents/MacOS/NotchWidgets --backdrop-test portada.jpg fondo.png   # TINT=1 / DIM=1
+build/NotchWidgets.app/Contents/MacOS/NotchWidgets --motion-test "https://…/video.m3u8" cuadro.png
 ```
 
-Dibuja el notch abierto en un PNG (con una canción de prueba) y sale, sin abrir la app. `NOTCH_MONTH` mueve el calendario esa cantidad de meses y `NOTCH_LOCK` dibuja el reproductor de la pantalla de bloqueo (`compact`, `full` o `lyrics`) con una canción y una letra de prueba (`NOTCH_ART=imagen.jpg` usa esa portada). `--art-test` busca la portada grande y la animada de un álbum e imprime lo que encontró.
+Dibuja el notch abierto en un PNG (con una canción de prueba) y sale, sin abrir la app. `NOTCH_MONTH` mueve el calendario esa cantidad de meses y `NOTCH_LOCK` dibuja el reproductor de la pantalla de bloqueo (`compact`, `full` o `lyrics`) con una canción y una letra de prueba (`NOTCH_ART=imagen.jpg` usa esa portada). `--art-test` busca la portada grande y la animada de un álbum e imprime lo que encontró. `--backdrop-test` dibuja las tres ventanas del fondo sobre el fondo de pantalla (con `TINT=1` en rojo, para ver el hueco; con `DIM=1`, oscurecido como con la letra). `--motion-test` reproduce una portada animada y guarda un cuadro.
