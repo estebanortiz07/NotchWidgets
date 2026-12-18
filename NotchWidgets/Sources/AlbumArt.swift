@@ -58,8 +58,7 @@ final class AlbumArtModel: ObservableObject {
 
     // MARK: - Red
 
-    private struct SearchResponse: Decodable { let results: [Item] }
-    private struct Item: Decodable {
+    struct Item {
         let collectionName: String?
         let artistName: String?
         let collectionViewUrl: String?
@@ -99,32 +98,91 @@ final class AlbumArtModel: ObservableObject {
         return result
     }
 
-    private nonisolated static func findAlbum(artist: String, album: String, title: String,
-                                              country: String) async -> Item? {
-        func clean(_ s: String) -> String {
-            s.lowercased()
-                .replacingOccurrences(of: " - single", with: "")
-                .replacingOccurrences(of: " - ep", with: "")
-                .folding(options: .diacriticInsensitive, locale: nil)
-                .trimmingCharacters(in: .whitespaces)
+    /// Normaliza un nombre para compararlo: minúsculas, sin tildes ni signos, sin "- Single".
+    nonisolated static func normalize(_ s: String, dropParentheses: Bool = false) -> String {
+        var t = s.folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: nil).lowercased()
+        for suffix in [" - single", " - ep"] where t.hasSuffix(suffix) { t.removeLast(suffix.count) }
+        if dropParentheses {
+            t = t.replacingOccurrences(of: #"\s*[\(\[][^\)\]]*[\)\]]"#, with: "", options: .regularExpression)
         }
-        let wantAlbum = clean(album)
-        let wantArtist = clean(artist)
+        return t.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(String.init).joined()
+    }
 
-        // 1) Por álbum.  2) Por canción (da el álbum al que pertenece).
-        let attempts: [(String, String)] = [("\(artist) \(album)", "album"), ("\(artist) \(title)", "song")]
-        for (term, entity) in attempts where !term.trimmingCharacters(in: .whitespaces).isEmpty {
-            var c = URLComponents(string: "https://itunes.apple.com/search")!
-            c.queryItems = [.init(name: "term", value: term), .init(name: "entity", value: entity),
-                            .init(name: "limit", value: "15"), .init(name: "country", value: country)]
-            guard let url = c.url,
-                  let (data, _) = try? await URLSession.shared.data(from: url),
-                  let items = try? JSONDecoder().decode(SearchResponse.self, from: data).results,
-                  !items.isEmpty else { continue }
+    /// Mismo álbum: igual tras normalizar, o igual quitando "(Deluxe)", "[Remastered]", etc.
+    nonisolated static func sameAlbum(_ a: String, _ b: String) -> Bool {
+        let x = normalize(a), y = normalize(b)
+        if !x.isEmpty, x == y { return true }
+        let x2 = normalize(a, dropParentheses: true), y2 = normalize(b, dropParentheses: true)
+        return !x2.isEmpty && x2 == y2
+    }
 
-            let sameArtist = items.filter { clean($0.artistName ?? "").contains(wantArtist) || wantArtist.contains(clean($0.artistName ?? "")) }
-            if let exact = sameArtist.first(where: { clean($0.collectionName ?? "") == wantAlbum }) { return exact }
-            if entity == "song", let first = sameArtist.first { return first }
+    /// Artistas por separado: "Bad Bunny & Jhayco" → ["badbunny", "jhayco"].
+    nonisolated static func artistNames(_ s: String) -> [String] {
+        let parts = s.replacingOccurrences(of: #"(?i)\s+(feat\.?|ft\.?|featuring|con|with|y|and|x)\s+|\s*[&,/]\s*"#,
+                                           with: "|", options: .regularExpression)
+            .split(separator: "|").map { normalize(String($0)) }.filter { !$0.isEmpty }
+        return parts.isEmpty ? [normalize(s)] : parts
+    }
+
+    nonisolated static func sameArtist(_ wanted: String, _ found: String) -> Bool {
+        let w = Set(artistNames(wanted)), f = Set(artistNames(found))
+        return !w.isDisjoint(with: f) || normalize(wanted) == normalize(found)
+    }
+
+    private nonisolated static func search(_ params: [String: String]) async -> [[String: Any]] {
+        var c = URLComponents(string: "https://itunes.apple.com/search")!
+        c.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
+        return await get(c.url)
+    }
+
+    private nonisolated static func lookup(_ params: [String: String]) async -> [[String: Any]] {
+        var c = URLComponents(string: "https://itunes.apple.com/lookup")!
+        c.queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
+        return await get(c.url)
+    }
+
+    private nonisolated static func get(_ url: URL?) async -> [[String: Any]] {
+        guard let url, let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        return obj["results"] as? [[String: Any]] ?? []
+    }
+
+    private nonisolated static func item(_ d: [String: Any]) -> Item {
+        Item(collectionName: d["collectionName"] as? String, artistName: d["artistName"] as? String,
+             collectionViewUrl: d["collectionViewUrl"] as? String, artworkUrl100: d["artworkUrl100"] as? String)
+    }
+
+    /// Busca el álbum exacto. Si no lo encuentra con certeza, no devuelve nada: es mejor quedarse
+    /// con la portada de la app Música que mostrar la de otro álbum.
+    nonisolated static func findAlbum(artist: String, album: String, title: String,
+                                      country: String) async -> Item? {
+        guard !album.isEmpty else { return nil }
+        func matches(_ d: [String: Any]) -> Bool {
+            sameAlbum(d["collectionName"] as? String ?? "", album) && sameArtist(artist, d["artistName"] as? String ?? "")
+        }
+
+        let mainArtist = artist.replacingOccurrences(of: #"(?i)\s+(feat\.?|ft\.?|featuring)\s+.*$|\s*[&,].*$"#,
+                                                     with: "", options: .regularExpression)
+
+        // 1) Búsqueda de álbumes por nombre.
+        let albums = await search(["term": "\(mainArtist) \(album)", "entity": "album", "limit": "25", "country": country])
+        if let hit = albums.first(where: matches) { return item(hit) }
+
+        // 2) Todos los álbumes del artista (el buscador a veces no encuentra álbumes conocidos,
+        //    p. ej. "nadie sabe lo que va a pasar mañana" de Bad Bunny).
+        let artists = await search(["term": mainArtist, "entity": "musicArtist", "limit": "5", "country": country])
+        for a in artists where sameArtist(mainArtist, a["artistName"] as? String ?? "") {
+            guard let id = a["artistId"] as? Int else { continue }
+            let list = await lookup(["id": "\(id)", "entity": "album", "limit": "200", "country": country])
+            if let hit = list.first(where: { ($0["wrapperType"] as? String) == "collection" && matches($0) }) {
+                return item(hit)
+            }
+        }
+
+        // 3) Por la canción, pero solo si es de ese mismo álbum.
+        let songs = await search(["term": "\(mainArtist) \(title)", "entity": "song", "limit": "25", "country": country])
+        if let hit = songs.first(where: { matches($0) && normalize($0["trackName"] as? String ?? "", dropParentheses: true) == normalize(title, dropParentheses: true) }) {
+            return item(hit)
         }
         return nil
     }

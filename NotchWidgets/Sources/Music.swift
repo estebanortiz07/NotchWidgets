@@ -8,6 +8,8 @@ final class MusicModel: ObservableObject {
     @Published var title = ""
     @Published var artist = ""
     @Published var album = ""
+    /// Artista del álbum (en colaboraciones, "artist" puede ser "Bad Bunny & Jhayco").
+    @Published var albumArtist = ""
     @Published var isPlaying = false
     @Published var artwork: NSImage?
     @Published var duration: Double = 0
@@ -17,6 +19,8 @@ final class MusicModel: ObservableObject {
     private var basePosition: Double = 0
     private var baseDate = Date()
     private var artworkKey = ""
+    /// Último salto: una lectura de Música pedida antes de él traería la posición vieja.
+    private var lastSeek = Date.distantPast
 
     static let bundleID = "com.apple.Music"
 
@@ -57,6 +61,7 @@ final class MusicModel: ObservableObject {
         title = newTitle
         artist = info["Artist"] as? String ?? ""
         album = info["Album"] as? String ?? ""
+        if let aa = info["Album Artist"] as? String { albumArtist = aa }
         if let ms = info["Total Time"] as? Double { duration = ms / 1000 }
         else if let ms = info["Total Time"] as? Int { duration = Double(ms) / 1000 }
         isPlaying = state == "Playing"
@@ -71,7 +76,7 @@ final class MusicModel: ObservableObject {
     }
 
     private func clear() {
-        title = ""; artist = ""; album = ""
+        title = ""; artist = ""; album = ""; albumArtist = ""
         isPlaying = false; artwork = nil; duration = 0
         basePosition = 0; artworkKey = ""
     }
@@ -86,7 +91,7 @@ final class MusicModel: ObservableObject {
         tell application "Music"
             if player state is stopped then return "stopped"
             set t to current track
-            return (player state as text) & linefeed & (name of t) & linefeed & (artist of t) & linefeed & (album of t) & linefeed & ((duration of t) as text) & linefeed & ((player position) as text)
+            return (player state as text) & linefeed & (name of t) & linefeed & (artist of t) & linefeed & (album of t) & linefeed & ((duration of t) as text) & linefeed & ((player position) as text) & linefeed & (album artist of t)
         end tell
         """
         let asked = Date()
@@ -104,7 +109,11 @@ final class MusicModel: ObservableObject {
             let d = Self.number(parts[4])
             if abs(self.duration - d) > 0.01 { self.duration = d }
             // La posición se midió cuando se hizo la pregunta.
-            self.basePosition = Self.number(parts[5]); self.baseDate = asked
+            if asked > self.lastSeek {
+                self.basePosition = Self.number(parts[5]); self.baseDate = asked
+            }
+            let aa = parts.count > 6 ? parts[6] : ""
+            if self.albumArtist != aa { self.albumArtist = aa }
             self.loadArtworkIfNeeded()
         }
     }
@@ -136,8 +145,13 @@ final class MusicModel: ObservableObject {
     /// Salta a un segundo de la canción (al tocar una línea de la letra).
     func seek(to seconds: Double) {
         guard isMusicRunning else { return }
-        runAsync("tell application \"Music\" to set player position to \(String(format: "%.2f", seconds))") { _ in }
-        basePosition = seconds; baseDate = Date()
+        let target = min(max(seconds, 0), max(duration - 0.5, 0))
+        // AppleScript necesita punto decimal, sea cual sea el idioma del sistema.
+        let value = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), target)
+        runAsync("tell application \"Music\" to set player position to \(value)") { _ in }
+        lastSeek = Date()
+        objectWillChange.send()          // redibuja ya la barra y la letra
+        basePosition = target; baseDate = Date()
     }
 
     /// Letra guardada dentro de la canción en Música (si la tiene).

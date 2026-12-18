@@ -27,12 +27,16 @@ struct NotchWidgetsMain {
         if let i = CommandLine.arguments.firstIndex(of: "--art-test"), i + 3 < CommandLine.arguments.count {
             let args = CommandLine.arguments
             let model = AlbumArtModel()
+            let country = (Locale.current.region?.identifier ?? "US").lowercased()
+            var albumName = "…"
+            Task { albumName = await AlbumArtModel.findAlbum(artist: args[i + 1], album: args[i + 2], title: args[i + 3], country: country)?.collectionName ?? "ninguno (se usa la portada de Música)" }
             model.load(artist: args[i + 1], album: args[i + 2], title: args[i + 3])
             let deadline = Date().addingTimeInterval(20)
             while Date() < deadline, model.hiRes == nil {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.2))
             }
             RunLoop.main.run(until: Date().addingTimeInterval(4))
+            print("álbum encontrado:", albumName)
             print("portada:", model.hiRes.map { "\(Int($0.size.width))x\(Int($0.size.height))" } ?? "no")
             print("animada:", model.motion?.absoluteString ?? "no")
             print("cuadro fijo de la animada:", model.motionStill.map { "\($0.width)x\($0.height)" } ?? "no")

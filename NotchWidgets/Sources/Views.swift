@@ -349,27 +349,7 @@ struct MusicCard: View {
                 Spacer(minLength: 0)
             }
 
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                let pos = music.position(at: ctx.date)
-                VStack(spacing: 2) {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(.white.opacity(0.15))
-                            Capsule().fill(.white)
-                                .frame(width: music.duration > 0 ? geo.size.width * pos / music.duration : 0)
-                        }
-                    }
-                    .frame(height: 4)
-                    HStack {
-                        Text(Self.time(pos))
-                        Spacer()
-                        Text("-" + Self.time(max(0, music.duration - pos)))
-                    }
-                    .font(.system(size: 9, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.45))
-                }
-            }
+            SeekBar(music: music, barHeight: 4, trackOpacity: 0.15, labelSize: 9, labelOpacity: 0.45, spacing: 2)
 
             HStack(spacing: 22) {
                 Button { music.previous() } label: { Image(systemName: "backward.fill") }
@@ -386,6 +366,72 @@ struct MusicCard: View {
 
     private static func time(_ s: Double) -> String {
         let t = Int(s)
+        return String(format: "%d:%02d", t / 60, t % 60)
+    }
+}
+
+
+// MARK: - Barra de progreso (se puede tocar o arrastrar para adelantar)
+
+/// Barra de reproducción: un clic salta a ese punto y arrastrar va mostrando el tiempo; al
+/// soltar, Música salta ahí. La usan el widget del notch y la pantalla de bloqueo.
+struct SeekBar: View {
+    @ObservedObject var music: MusicModel
+    var barHeight: CGFloat = 5
+    var trackOpacity: Double = 0.25
+    var labelSize: CGFloat = 11
+    var labelOpacity: Double = 0.6
+    var spacing: CGFloat = 4
+
+    /// Fracción (0…1) mientras se arrastra; nil si no.
+    @GestureState private var scrub: Double?
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let live = music.position(at: ctx.date)
+            let pos = scrub.map { $0 * music.duration } ?? live
+            VStack(spacing: spacing) {
+                GeometryReader { geo in
+                    let w = max(geo.size.width, 1)
+                    let fraction = music.duration > 0 ? min(max(pos / music.duration, 0), 1) : 0
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(trackOpacity))
+                        Capsule().fill(.white)
+                            .frame(width: w * fraction)
+                    }
+                    .frame(height: scrub == nil ? barHeight : barHeight * 1.8)
+                    .frame(maxHeight: .infinity)          // centrada en una zona más alta, fácil de tocar
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                            .updating($scrub) { value, state, _ in
+                                state = min(max(value.location.x / w, 0), 1)
+                            }
+                            .onEnded { value in
+                                guard music.duration > 0 else { return }
+                                let f = min(max(value.location.x / w, 0), 1)
+                                music.seek(to: f * music.duration)
+                            }
+                    )
+                    .animation(.easeOut(duration: 0.15), value: scrub == nil)
+                }
+                .frame(height: max(barHeight * 3.2, 14))
+                .padding(.vertical, -(max(barHeight * 3.2, 14) - barHeight) / 2 + 1)
+                HStack {
+                    Text(Self.time(pos))
+                    Spacer()
+                    Text("-" + Self.time(max(0, music.duration - pos)))
+                }
+                .font(.system(size: labelSize, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(labelOpacity))
+            }
+        }
+        .help("Haz clic o arrastra para adelantar")
+    }
+
+    static func time(_ s: Double) -> String {
+        let t = Int(max(s, 0))
         return String(format: "%d:%02d", t / 60, t % 60)
     }
 }

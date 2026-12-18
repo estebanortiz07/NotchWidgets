@@ -192,7 +192,8 @@ final class LockScreenController {
 
     private func loadArt() {
         guard isLocked, music.hasTrack else { return }
-        art.load(artist: music.artist, album: music.album, title: music.title)
+        art.load(artist: music.albumArtist.isEmpty ? music.artist : music.albumArtist,
+                 album: music.album, title: music.title)
     }
 
     private func loadLyricsIfNeeded() {
@@ -349,32 +350,7 @@ struct ProgressRow: View {
     var barHeight: CGFloat = 5
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            let pos = music.position(at: ctx.date)
-            VStack(spacing: 4) {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.25))
-                        Capsule().fill(.white)
-                            .frame(width: music.duration > 0 ? geo.size.width * pos / music.duration : 0)
-                    }
-                }
-                .frame(height: barHeight)
-                HStack {
-                    Text(Self.time(pos))
-                    Spacer()
-                    Text("-" + Self.time(max(0, music.duration - pos)))
-                }
-                .font(.system(size: 11, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(.white.opacity(0.6))
-            }
-        }
-    }
-
-    static func time(_ s: Double) -> String {
-        let t = Int(s)
-        return String(format: "%d:%02d", t / 60, t % 60)
+        SeekBar(music: music, barHeight: barHeight)
     }
 }
 
