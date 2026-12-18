@@ -40,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let model = NotchModel()
     private let musicModel = MusicModel()
+    private var lockScreen: LockScreenController!
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var pendingWork: DispatchWorkItem?
@@ -50,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         createStatusItem()
         layout()
         musicModel.refresh()
+        lockScreen = LockScreenController(music: musicModel)
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
@@ -184,9 +186,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         login.target = self
         login.tag = 1
         menu.addItem(login)
+        let lock = NSMenuItem(title: "Música en la pantalla de bloqueo", action: #selector(toggleLockScreen), keyEquivalent: "")
+        lock.target = self
+        lock.tag = 2
+        menu.addItem(lock)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Salir", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
+    }
+
+    @objc private func toggleLockScreen() {
+        LockScreenController.isEnabled.toggle()
+        lockScreen.update()
     }
 
     @objc private func toggleLogin() {
@@ -205,6 +216,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.item(withTag: 1)?.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        menu.item(withTag: 2)?.state = LockScreenController.isEnabled ? .on : .off
     }
 }
 
@@ -218,9 +230,23 @@ private func snapshot(to path: String) {
     let music = MusicModel()
     music.title = "Canción de prueba"; music.artist = "Artista"; music.album = "Álbum"
     music.duration = 214; music.isPlaying = false
-    let host = NSHostingView(rootView: NotchRootView(model: model, music: music)
-        .background(Color(white: 0.55)))
-    host.frame = CGRect(origin: .zero, size: size)
+    let lockMode = ProcessInfo.processInfo.environment["NOTCH_LOCK"] != nil
+    if lockMode {
+        // Portada de prueba: un degradado.
+        music.isPlaying = true
+        music.artwork = NSImage(size: NSSize(width: 300, height: 300), flipped: false) { r in
+            NSGradient(colors: [.systemIndigo, .systemPink, .systemOrange])?.draw(in: r, angle: 45)
+            return true
+        }
+    }
+    let root: AnyView = lockMode
+        ? AnyView(LockMusicView(music: music).padding(40).background(
+            LinearGradient(colors: [Color(red: 0.2, green: 0.3, blue: 0.4), Color(red: 0.35, green: 0.45, blue: 0.5)],
+                           startPoint: .top, endPoint: .bottom)))
+        : AnyView(NotchRootView(model: model, music: music).background(Color(white: 0.55)))
+    let host = NSHostingView(rootView: root)
+    host.frame = CGRect(origin: .zero, size: lockMode
+        ? CGSize(width: LockMusicView.size.width + 80, height: LockMusicView.size.height + 80) : size)
     let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
     window.contentView = host
     host.layoutSubtreeIfNeeded()
