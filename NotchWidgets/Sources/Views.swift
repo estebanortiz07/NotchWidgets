@@ -1,0 +1,391 @@
+import SwiftUI
+
+// MARK: - Forma del notch
+
+/// Rectángulo negro con curvas "hacia afuera" arriba (para fundirse con la barra de menús)
+/// y esquinas redondeadas abajo, como el Dynamic Island.
+struct NotchShape: Shape {
+    var topRadius: CGFloat
+    var bottomRadius: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(topRadius, bottomRadius) }
+        set { topRadius = newValue.first; bottomRadius = newValue.second }
+    }
+
+    func path(in r: CGRect) -> Path {
+        let t = topRadius, b = bottomRadius
+        var p = Path()
+        p.move(to: CGPoint(x: r.minX, y: r.minY))
+        p.addQuadCurve(to: CGPoint(x: r.minX + t, y: r.minY + t), control: CGPoint(x: r.minX + t, y: r.minY))
+        p.addLine(to: CGPoint(x: r.minX + t, y: r.maxY - b))
+        p.addQuadCurve(to: CGPoint(x: r.minX + t + b, y: r.maxY), control: CGPoint(x: r.minX + t, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.maxX - t - b, y: r.maxY))
+        p.addQuadCurve(to: CGPoint(x: r.maxX - t, y: r.maxY - b), control: CGPoint(x: r.maxX - t, y: r.maxY))
+        p.addLine(to: CGPoint(x: r.maxX - t, y: r.minY + t))
+        p.addQuadCurve(to: CGPoint(x: r.maxX, y: r.minY), control: CGPoint(x: r.maxX - t, y: r.minY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+// MARK: - Vista raíz
+
+struct NotchRootView: View {
+    @ObservedObject var model: NotchModel
+    @ObservedObject var music: MusicModel
+
+    private var showMusicEars: Bool { music.isPlaying }
+
+    private let earWidth: CGFloat = 62
+
+    private var size: CGSize {
+        if model.isExpanded { return model.expandedSize }
+        if showMusicEars {
+            return CGSize(width: model.notchSize.width + earWidth * 2, height: model.notchSize.height)
+        }
+        return model.notchSize
+    }
+
+    private var topRadius: CGFloat { model.isExpanded ? 14 : 6 }
+    private var bottomRadius: CGFloat { model.isExpanded ? 30 : 10 }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            NotchShape(topRadius: topRadius, bottomRadius: bottomRadius)
+                .fill(.black)
+                .frame(width: size.width + topRadius * 2, height: size.height)
+                .shadow(color: .black.opacity(model.isExpanded ? 0.45 : 0), radius: 12, y: 4)
+
+            Group {
+                if model.isExpanded {
+                    ExpandedView(model: model, music: music)
+                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
+                } else if showMusicEars {
+                    MusicEars(music: music, notchWidth: model.notchSize.width, earWidth: earWidth)
+                        .frame(height: model.notchSize.height)
+                        .transition(.opacity)
+                }
+            }
+            .frame(width: size.width, height: size.height, alignment: .top)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .animation(.spring(response: 0.4, dampingFraction: 0.78), value: model.isExpanded)
+        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: showMusicEars)
+        .preferredColorScheme(.dark)
+    }
+}
+
+// MARK: - Notch abierto
+
+struct ExpandedView: View {
+    @ObservedObject var model: NotchModel
+    @ObservedObject var music: MusicModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HeaderRow(notchWidth: model.hasNotch ? model.notchSize.width : 0, battery: model.battery)
+                .frame(height: model.notchSize.height)
+                .padding(.horizontal, 26)
+
+            HStack(spacing: 10) {
+                MusicCard(music: music)
+                    .frame(width: 250)
+                CalendarCard(model: model)
+                    .frame(width: 240)
+                NoteCard()
+            }
+            .frame(height: 150)
+            .padding(.horizontal, 18)
+            .padding(.top, 8)
+
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.white)
+    }
+}
+
+struct HeaderRow: View {
+    let notchWidth: CGFloat
+    let battery: BatteryInfo?
+
+    var body: some View {
+        HStack {
+            Text(Date.now, format: .dateTime.weekday(.wide).day().month(.wide))
+                .textCase(.uppercase)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.65))
+            Spacer(minLength: notchWidth)
+            if let battery {
+                HStack(spacing: 5) {
+                    Text("\(battery.percent)%")
+                        .font(.system(size: 11, weight: .semibold))
+                        .monospacedDigit()
+                    Image(systemName: battery.symbol)
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(battery.percent <= 20 && !battery.onAC ? .red : (battery.isCharging ? .green : .white))
+                }
+                .foregroundStyle(.white.opacity(0.8))
+            }
+        }
+    }
+}
+
+// MARK: - Widgets
+
+struct Card<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        content
+            .padding(12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+}
+
+struct CalendarCard: View {
+    @ObservedObject var model: NotchModel
+    private let cal = Calendar.current
+
+    /// Primer día del mes que se está viendo (el actual + lo que hayas avanzado o retrocedido).
+    private var shownMonth: Date {
+        let start = cal.dateInterval(of: .month, for: Date())?.start ?? Date()
+        return cal.date(byAdding: .month, value: model.calendarMonthOffset, to: start) ?? start
+    }
+
+    private var weekdaySymbols: [String] {
+        let s = cal.veryShortStandaloneWeekdaySymbols
+        let start = cal.firstWeekday - 1
+        return Array(s[start...] + s[..<start])
+    }
+
+    /// Celdas del mes: nil para huecos antes del día 1.
+    private var cells: [Int?] {
+        guard let days = cal.range(of: .day, in: .month, for: shownMonth) else { return [] }
+        let firstWeekday = cal.component(.weekday, from: shownMonth)
+        let offset = (firstWeekday - cal.firstWeekday + 7) % 7
+        return Array(repeating: nil, count: offset) + days.map { Optional($0) }
+    }
+
+    var body: some View {
+        let isCurrentMonth = model.calendarMonthOffset == 0
+        let today = isCurrentMonth ? cal.component(.day, from: Date()) : -1
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
+        Card {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    Button { model.calendarMonthOffset = 0 } label: {
+                        Text(shownMonth, format: .dateTime.month(.wide).year())
+                            .textCase(.uppercase)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(isCurrentMonth ? .red : .white)
+                            .contentTransition(.numericText())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Volver a hoy")
+                    Spacer(minLength: 0)
+                    if !isCurrentMonth {
+                        Button("Hoy") { model.calendarMonthOffset = 0 }
+                            .buttonStyle(PillButton(selected: true, tint: .red))
+                    }
+                    Button { model.calendarMonthOffset -= 1 } label: { Image(systemName: "chevron.left") }
+                        .buttonStyle(PillButton(selected: false))
+                    Button { model.calendarMonthOffset += 1 } label: { Image(systemName: "chevron.right") }
+                        .buttonStyle(PillButton(selected: false))
+                }
+                .animation(.snappy, value: model.calendarMonthOffset)
+
+                LazyVGrid(columns: columns, spacing: 1) {
+                    ForEach(Array(weekdaySymbols.enumerated()), id: \.offset) { i, s in
+                        Text(s).font(.system(size: 8, weight: .semibold)).foregroundStyle(.white.opacity(0.45))
+                            .id("w\(i)")
+                    }
+                    ForEach(Array(cells.enumerated()).map { (id: $0.offset + 100, day: $0.element) }, id: \.id) { _, day in
+                        Text(day.map(String.init) ?? "")
+                            .font(.system(size: 9, weight: day == today ? .bold : .regular))
+                            .monospacedDigit()
+                            .frame(width: 15, height: 13)
+                            .background(Circle().fill(day == today ? Color.red : .clear).frame(width: 15, height: 15))
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}
+
+struct PillButton: ButtonStyle {
+    var selected: Bool
+    var tint: Color = .white
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 10, weight: .semibold))
+            .frame(minWidth: 26, minHeight: 18)
+            .padding(.horizontal, 4)
+            .background(Capsule().fill(tint.opacity(selected ? 0.3 : 0.1)))
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            .contentShape(Capsule())
+    }
+}
+
+struct NoteCard: View {
+    @AppStorage("quickNote") private var note = ""
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 4) {
+                Label("Nota rápida", systemImage: "note.text")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.yellow)
+                ZStack(alignment: .topLeading) {
+                    if note.isEmpty {
+                        Text("Escribe algo…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.35))
+                            .padding(.top, 1).padding(.leading, 5)
+                    }
+                    TextEditor(text: $note)
+                        .font(.system(size: 12))
+                        .scrollContentBackground(.hidden)
+                        .scrollIndicators(.never)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Música
+
+/// Portada a la izquierda del notch y ondas animadas a la derecha mientras suena algo.
+struct MusicEars: View {
+    @ObservedObject var music: MusicModel
+    let notchWidth: CGFloat
+    let earWidth: CGFloat
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Group {
+                if let art = music.artwork {
+                    Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
+                } else {
+                    Image(systemName: "music.note").foregroundStyle(.pink)
+                }
+            }
+            .frame(width: 20, height: 20)
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .frame(width: earWidth)
+            Spacer().frame(width: notchWidth)
+            Image(systemName: "waveform")
+                .symbolEffect(.variableColor.iterative, options: .repeating)
+                .foregroundStyle(.pink)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: earWidth)
+        }
+    }
+}
+
+struct MusicCard: View {
+    @ObservedObject var music: MusicModel
+
+    var body: some View {
+        Card {
+            if music.needsPermission {
+                VStack(spacing: 8) {
+                    Image(systemName: "lock.fill").foregroundStyle(.pink)
+                    Text("Permite que NotchWidgets controle Música")
+                        .font(.system(size: 11, weight: .medium))
+                        .multilineTextAlignment(.center)
+                    Button("Abrir Configuración") { music.openPrivacySettings() }
+                        .buttonStyle(PillButton(selected: true, tint: .pink))
+                }
+            } else if music.hasTrack {
+                playing
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 26))
+                        .foregroundStyle(.pink)
+                    Text("No suena nada")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Button(music.isMusicRunning ? "Reproducir" : "Abrir Música") {
+                        music.isMusicRunning ? music.playPause() : music.openMusic()
+                    }
+                    .buttonStyle(PillButton(selected: true, tint: .pink))
+                }
+            }
+        }
+    }
+
+    private var playing: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Group {
+                    if let art = music.artwork {
+                        Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
+                    } else {
+                        ZStack {
+                            Color.pink.opacity(0.25)
+                            Image(systemName: "music.note").foregroundStyle(.pink)
+                        }
+                    }
+                }
+                .frame(width: 58, height: 58)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(music.title)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    Text(music.artist)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .lineLimit(1)
+                    Text(music.album)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                let pos = music.position(at: ctx.date)
+                VStack(spacing: 2) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.15))
+                            Capsule().fill(.white)
+                                .frame(width: music.duration > 0 ? geo.size.width * pos / music.duration : 0)
+                        }
+                    }
+                    .frame(height: 4)
+                    HStack {
+                        Text(Self.time(pos))
+                        Spacer()
+                        Text("-" + Self.time(max(0, music.duration - pos)))
+                    }
+                    .font(.system(size: 9, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.45))
+                }
+            }
+
+            HStack(spacing: 22) {
+                Button { music.previous() } label: { Image(systemName: "backward.fill") }
+                Button { music.playPause() } label: {
+                    Image(systemName: music.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 20))
+                }
+                Button { music.next() } label: { Image(systemName: "forward.fill") }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 14))
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private static func time(_ s: Double) -> String {
+        let t = Int(s)
+        return String(format: "%d:%02d", t / 60, t % 60)
+    }
+}
