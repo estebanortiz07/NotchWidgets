@@ -11,6 +11,25 @@ struct NotchWidgetsMain {
             snapshot(to: CommandLine.arguments[i + 1])
             return
         }
+        // Prueba: `NotchWidgets --art-test "Artista" "Álbum" "Canción"` busca la portada y sale.
+        if let i = CommandLine.arguments.firstIndex(of: "--art-test"), i + 3 < CommandLine.arguments.count {
+            let args = CommandLine.arguments
+            let model = AlbumArtModel()
+            model.load(artist: args[i + 1], album: args[i + 2], title: args[i + 3])
+            let deadline = Date().addingTimeInterval(20)
+            while Date() < deadline, model.hiRes == nil || (model.motionSquare == nil && Date() < deadline.addingTimeInterval(-12)) {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1))
+            print("portada:", model.hiRes.map { "\(Int($0.size.width))x\(Int($0.size.height))" } ?? "no")
+            print("animada cuadrada:", model.motionSquare?.absoluteString ?? "no")
+            print("animada vertical:", model.motionTall?.absoluteString ?? "no")
+            if let out = ProcessInfo.processInfo.environment["ART_OUT"], let img = model.hiRes,
+               let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                try? rep.representation(using: .jpeg, properties: [:])?.write(to: URL(fileURLWithPath: out))
+            }
+            return
+        }
         // `NotchWidgets --enable-login` activa el inicio automático y sale.
         if CommandLine.arguments.contains("--enable-login") {
             do {
@@ -47,6 +66,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var previousApp: NSRunningApplication?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Si la app se cerró con la portada puesta de fondo, devuelve el fondo original.
+        WallpaperSwap.restoreIfNeeded()
         createPanel()
         createStatusItem()
         layout()
@@ -67,6 +88,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.updateHover() }
             return event
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        WallpaperSwap.restoreIfNeeded()
     }
 
     // MARK: - Ventana
@@ -190,9 +215,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lock.target = self
         lock.tag = 2
         menu.addItem(lock)
+        let cover = NSMenuItem(title: "Portada también detrás de la contraseña", action: #selector(toggleCoverWallpaper), keyEquivalent: "")
+        cover.target = self
+        cover.tag = 3
+        menu.addItem(cover)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Salir", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
+    }
+
+    @objc private func toggleCoverWallpaper() {
+        WallpaperSwap.isEnabled.toggle()
+        if !WallpaperSwap.isEnabled { WallpaperSwap.restoreIfNeeded() }
     }
 
     @objc private func toggleLockScreen() {
@@ -217,6 +251,7 @@ extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.item(withTag: 1)?.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.item(withTag: 2)?.state = LockScreenController.isEnabled ? .on : .off
+        menu.item(withTag: 3)?.state = WallpaperSwap.isEnabled ? .on : .off
     }
 }
 
@@ -245,6 +280,11 @@ private func snapshot(to path: String) {
         let ui = LockUIState()
         ui.isFull = lockMode != "compact" && lockMode != "1"
         ui.showLyrics = lockMode == "lyrics"
+        let art = AlbumArtModel()
+        if let path = ProcessInfo.processInfo.environment["NOTCH_ART"], let img = NSImage(contentsOfFile: path) {
+            music.artwork = img
+            art.setPreview(img)
+        }
         let lyrics = LyricsModel()
         lyrics.setPreview("""
         [00:24.00] Come on, come on
@@ -273,11 +313,31 @@ private func snapshot(to path: String) {
                         .overlay(Text("Introduce la contraseña").font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)))
                     Spacer().frame(height: 60)
                 }
-                LockRootView(music: music, lyrics: lyrics, ui: ui, screenHeight: screen.height)
+                // La franja de abajo, como quedaría con la portada de fondo de pantalla.
+                if ui.isFull {
+                    CoverBackdrop(image: art.hiRes ?? music.artwork, size: screen, dimmed: ui.showLyrics)
+                }
+                VStack(spacing: 8) {
+                    Spacer()
+                    Circle().fill(.white.opacity(0.35)).frame(width: 64, height: 64)
+                    Text("Usuario").font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                    Capsule().fill(.white.opacity(0.25)).frame(width: 190, height: 30)
+                        .overlay(Text("Contraseña").font(.system(size: 12)).foregroundStyle(.white.opacity(0.7)))
+                    Spacer().frame(height: 60)
+                }
+                LockRootView(music: music, lyrics: lyrics, art: art, ui: ui, screenSize: screen)
                     .frame(width: screen.width, height: screen.height - LockLayout.bottomInset)
             }
             .frame(width: screen.width, height: screen.height, alignment: .top)
         )
+    }
+    if lockMode != nil, let img = music.artwork {
+        // También dibuja el fondo de pantalla tal como lo genera la app (ImageRenderer).
+        let r = ImageRenderer(content: CoverBackdrop(image: img, size: CGSize(width: 1470, height: 956),
+                                                     dimmed: lockMode == "lyrics"))
+        if let wall = r.nsImage, let tiff = wall.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + ".wall.png"))
+        }
     }
     let host = NSHostingView(rootView: root)
     host.frame = CGRect(origin: .zero, size: frameSize)

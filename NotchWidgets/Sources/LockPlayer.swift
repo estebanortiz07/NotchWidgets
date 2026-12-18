@@ -32,12 +32,15 @@ final class LockScreenController {
 
     private let music: MusicModel
     private let lyrics = LyricsModel()
+    private let art = AlbumArtModel()
     private let ui = LockUIState()
     private var window: LockScreenWindow?
+    private var screen: NSScreen?
     private var isLocked = false
     private var cancellables = Set<AnyCancellable>()
     private var awakeAssertion: IOPMAssertionID = 0
     private var syncTimer: Timer?
+    private var wallpaperWork: DispatchWorkItem?
 
     static var isEnabled: Bool {
         get { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true }
@@ -49,9 +52,11 @@ final class LockScreenController {
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.isLocked = true
-                self?.music.refresh()
-                self?.update()
+                guard let self else { return }
+                self.isLocked = true
+                self.music.refresh()
+                self.loadArt()
+                self.update()
             }
         }
         dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
@@ -67,20 +72,40 @@ final class LockScreenController {
             .sink { [weak self] _ in DispatchQueue.main.async { self?.update() } }
             .store(in: &cancellables)
 
-        // Cambio de canción con la letra abierta: busca la nueva.
+        // Cambio de canción: nueva portada, nueva letra y nuevo fondo.
         music.$title
             .removeDuplicates()
-            .sink { [weak self] _ in DispatchQueue.main.async { self?.loadLyricsIfNeeded() } }
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.loadArt()
+                    self?.loadLyricsIfNeeded()
+                }
+            }
             .store(in: &cancellables)
 
         ui.$showLyrics
-            .sink { [weak self] _ in DispatchQueue.main.async { self?.loadLyricsIfNeeded() } }
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.loadLyricsIfNeeded()
+                    self?.scheduleWallpaper()
+                }
+            }
             .store(in: &cancellables)
 
-        // Pantalla completa: mantiene la pantalla encendida y la posición sincronizada.
+        // Cuando llega la portada grande, actualiza el fondo de pantalla.
+        art.$hiRes
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.scheduleWallpaper() } }
+            .store(in: &cancellables)
+
+        // Pantalla completa: pantalla encendida, posición sincronizada y portada de fondo.
         ui.$isFull
             .removeDuplicates()
-            .sink { [weak self] full in DispatchQueue.main.async { self?.setFullScreenActive(full) } }
+            .sink { [weak self] full in
+                DispatchQueue.main.async {
+                    self?.setFullScreenActive(full)
+                    self?.scheduleWallpaper()
+                }
+            }
             .store(in: &cancellables)
     }
 
@@ -93,11 +118,13 @@ final class LockScreenController {
             w.orderOut(nil)
             w.close()
             window = nil
+            WallpaperSwap.restoreIfNeeded()
         }
     }
 
     private func show() {
         guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
+        self.screen = screen
         // Toda la pantalla menos la franja de la contraseña.
         let frame = CGRect(x: screen.frame.minX, y: screen.frame.minY + LockLayout.bottomInset,
                            width: screen.frame.width, height: screen.frame.height - LockLayout.bottomInset)
@@ -112,8 +139,8 @@ final class LockScreenController {
         w.collectionBehavior = [.fullScreenAuxiliary, .stationary, .canJoinAllSpaces, .ignoresCycle]
         w.level = NSWindow.Level(rawValue: Int(Int32.max - 2))
         let host = NSHostingView(rootView: LockRootView(
-            music: music, lyrics: lyrics, ui: ui,
-            screenHeight: screen.frame.height
+            music: music, lyrics: lyrics, art: art, ui: ui,
+            screenSize: screen.frame.size
         ))
         host.sizingOptions = []
         w.contentView = host
@@ -123,10 +150,41 @@ final class LockScreenController {
         window = w
     }
 
+    private func loadArt() {
+        guard isLocked, music.hasTrack else { return }
+        art.load(artist: music.artist, album: music.album, title: music.title)
+    }
+
     private func loadLyricsIfNeeded() {
         guard ui.showLyrics, music.hasTrack else { return }
         lyrics.load(title: music.title, artist: music.artist, album: music.album,
                     duration: music.duration) { [weak self] in self?.music.embeddedLyrics() }
+    }
+
+    /// Pone (o quita) la portada como fondo de pantalla, para que llegue detrás de la contraseña.
+    private func scheduleWallpaper() {
+        wallpaperWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.applyWallpaper() }
+        }
+        wallpaperWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    private func applyWallpaper() {
+        guard isLocked, ui.isFull, window != nil, WallpaperSwap.isEnabled,
+              let screen, let image = art.hiRes ?? music.artwork else {
+            if !ui.isFull { WallpaperSwap.restoreIfNeeded() }
+            return
+        }
+        let renderer = ImageRenderer(content:
+            CoverBackdrop(image: image, size: screen.frame.size, dimmed: ui.showLyrics)
+                .frame(width: screen.frame.width, height: screen.frame.height)
+        )
+        renderer.scale = screen.backingScaleFactor
+        if let rendered = renderer.nsImage {
+            WallpaperSwap.apply(rendered, on: screen)
+        }
     }
 
     private func setFullScreenActive(_ active: Bool) {
@@ -161,26 +219,29 @@ final class LockScreenController {
 struct LockRootView: View {
     @ObservedObject var music: MusicModel
     @ObservedObject var lyrics: LyricsModel
+    @ObservedObject var art: AlbumArtModel
     @ObservedObject var ui: LockUIState
-    /// Alto de la pantalla completa (la ventana es más baja: le falta la franja de la contraseña).
-    let screenHeight: CGFloat
+    /// Tamaño de la pantalla completa (la ventana es más baja: le falta la franja de la contraseña).
+    let screenSize: CGSize
 
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .top) {
                 if ui.isFull {
-                    FullBackground(music: music)
+                    FullBackground(music: music, art: art, ui: ui,
+                                   screenSize: screenSize, windowHeight: geo.size.height)
                         .transition(.opacity)
-                    FullPlayerView(music: music, lyrics: lyrics, ui: ui, size: geo.size)
+                    FullPlayerView(music: music, lyrics: lyrics, art: art, ui: ui, size: geo.size)
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 } else {
                     // Mismo lugar que antes: centrado, un poco por debajo de la mitad de la pantalla.
                     LockMusicView(music: music, ui: ui)
-                        .padding(.top, max(0, screenHeight / 2 + 30 - LockMusicView.size.height / 2))
+                        .padding(.top, max(0, screenSize.height / 2 + 30 - LockMusicView.size.height / 2))
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            .clipped()
         }
         .animation(.spring(response: 0.5, dampingFraction: 0.86), value: ui.isFull)
         .animation(.spring(response: 0.5, dampingFraction: 0.86), value: ui.showLyrics)
@@ -333,46 +394,100 @@ struct LockMusicView: View {
     }
 }
 
-// MARK: - Pantalla completa
+// MARK: - Pantalla completa (estilo iOS 26)
 
-/// La portada desenfocada ocupa toda la pantalla y se desvanece abajo,
-/// donde macOS muestra la contraseña.
-struct FullBackground: View {
-    @ObservedObject var music: MusicModel
+/// La portada a toda pantalla, con degradados oscuros arriba (para la hora) y abajo
+/// (para los controles). Se dibuja con el tamaño de la pantalla entera: la misma imagen
+/// se usa como fondo de pantalla, así que encaja sin costuras con la zona de la contraseña.
+struct CoverBackdrop: View {
+    let image: NSImage?
+    let size: CGSize
+    var dimmed = false
 
     var body: some View {
-        // Color.clear fija el tamaño a la ventana; la portada "fill" va encima sin agrandarla.
-        Color.black
-            .overlay {
-                if let art = music.artwork {
-                    Image(nsImage: art)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .blur(radius: 90)
-                        .scaleEffect(1.3)
-                        .opacity(0.9)
-                } else {
-                    LinearGradient(colors: [.pink.opacity(0.5), .purple.opacity(0.45), .indigo.opacity(0.5)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                }
+        ZStack {
+            Color.black
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: size.width, height: size.height)
+                    .blur(radius: dimmed ? 60 : 0)
+                    .scaleEffect(dimmed ? 1.15 : 1)
+                    .clipped()
             }
-            .overlay(Color.black.opacity(0.32))
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
-        .mask(
+            CoverGradients(dimmed: dimmed)
+        }
+        .frame(width: size.width, height: size.height)
+    }
+}
+
+struct CoverGradients: View {
+    var dimmed = false
+
+    var body: some View {
+        ZStack {
             LinearGradient(stops: [
-                .init(color: .black, location: 0),
-                .init(color: .black, location: 0.82),
-                .init(color: .clear, location: 1),
+                .init(color: .black.opacity(0.5), location: 0),
+                .init(color: .black.opacity(0), location: 0.32),
+                .init(color: .black.opacity(0), location: 0.55),
+                .init(color: .black.opacity(0.6), location: 1),
             ], startPoint: .top, endPoint: .bottom)
+            if dimmed { Color.black.opacity(0.38) }
+        }
+    }
+}
+
+struct FullBackground: View {
+    @ObservedObject var music: MusicModel
+    @ObservedObject var art: AlbumArtModel
+    @ObservedObject var ui: LockUIState
+    let screenSize: CGSize
+    let windowHeight: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            CoverBackdrop(image: art.hiRes ?? music.artwork, size: screenSize, dimmed: ui.showLyrics)
+
+            // Portada animada encima de la fija; se desvanece al llegar a la franja de la
+            // contraseña, donde solo está el fondo de pantalla (fijo).
+            if !ui.showLyrics, let motion = art.motionSquare ?? art.motionTall {
+                LoopingVideoView(url: motion)
+                    .frame(width: screenSize.width, height: screenSize.height)
+                    .overlay(CoverGradients(dimmed: ui.showLyrics))
+                    .mask(
+                        VStack(spacing: 0) {
+                            Color.black.frame(height: max(0, windowHeight - 160))
+                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 160)
+                            Color.clear
+                        }
+                    )
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: screenSize.width, height: screenSize.height, alignment: .top)
+        .mask(
+            // Si no cambiamos el fondo de pantalla, que al menos se funda con el original.
+            VStack(spacing: 0) {
+                Color.black.frame(height: max(0, windowHeight - (WallpaperSwap.isEnabled ? 0 : 140)))
+                if !WallpaperSwap.isEnabled {
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: 140)
+                }
+                Color.clear
+            }
         )
-        .ignoresSafeArea()
+        .contentShape(Rectangle())
+        .onTapGesture { ui.collapse() }   // tocar la portada vuelve al reproductor pequeño
+        .animation(.easeInOut(duration: 0.6), value: art.motionSquare)
     }
 }
 
 struct FullPlayerView: View {
     @ObservedObject var music: MusicModel
     @ObservedObject var lyrics: LyricsModel
+    @ObservedObject var art: AlbumArtModel
     @ObservedObject var ui: LockUIState
     let size: CGSize
 
@@ -380,46 +495,47 @@ struct FullPlayerView: View {
     private let panelHeight: CGFloat = 170
 
     private var available: CGFloat { max(160, size.height - headerHeight - panelHeight - 40) }
-    private var bigArt: CGFloat { min(available, 440) }
     private var lyricsArt: CGFloat { min(available, 330) }
 
     var body: some View {
         VStack(spacing: 0) {
             ClockHeader()
                 .frame(height: headerHeight)
-
-            Spacer(minLength: 0)
+                .allowsHitTesting(false)
 
             if ui.showLyrics {
+                Spacer(minLength: 0)
                 HStack(alignment: .center, spacing: 56) {
-                    artworkButton(side: lyricsArt)
+                    Button { ui.showLyrics = false } label: {
+                        Group {
+                            if let motion = art.motionSquare {
+                                LoopingVideoView(url: motion)
+                            } else {
+                                ArtworkView(music: music, cornerRadius: 0)
+                            }
+                        }
+                        .frame(width: lyricsArt, height: lyricsArt)
+                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .shadow(color: .black.opacity(0.5), radius: 30, y: 14)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Ocultar la letra")
+
                     LyricsColumn(music: music, lyrics: lyrics)
                         .frame(width: min(560, size.width * 0.42), height: available)
                 }
                 .transition(.opacity)
+                Spacer(minLength: 0)
             } else {
-                artworkButton(side: bigArt)
-                    .transition(.opacity)
+                // La portada es el fondo: deja el centro libre (tocarlo vuelve al reproductor pequeño).
+                Spacer(minLength: 0).allowsHitTesting(false)
             }
-
-            Spacer(minLength: 0)
 
             ControlsPanel(music: music, ui: ui)
                 .frame(width: 600)
                 .padding(.bottom, 14)
         }
         .frame(width: size.width, height: size.height)
-    }
-
-    /// Tocar la portada vuelve a la tarjeta pequeña, como en el iPhone.
-    private func artworkButton(side: CGFloat) -> some View {
-        Button { ui.collapse() } label: {
-            ArtworkView(music: music, cornerRadius: 22)
-                .frame(width: side, height: side)
-                .shadow(color: .black.opacity(0.5), radius: 30, y: 14)
-        }
-        .buttonStyle(.plain)
-        .help("Volver al reproductor pequeño")
     }
 }
 
@@ -483,7 +599,8 @@ struct ControlsPanel: View {
         }
         .padding(.horizontal, 22)
         .padding(.vertical, 16)
-        .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(.white.opacity(0.14)))
+        .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(.black.opacity(0.28)))
+        .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(.white.opacity(0.10)))
         .overlay(RoundedRectangle(cornerRadius: 26, style: .continuous).strokeBorder(.white.opacity(0.16)))
     }
 }
