@@ -13,7 +13,7 @@ App nativa para macOS que convierte el notch del MacBook en un panel de widgets,
 | **Calendario** | El mes actual con el día de hoy en rojo. Las flechas ‹ › cambian de mes y el botón **Hoy** (o tocar el nombre del mes) vuelve al actual. Al cerrar el notch vuelve solo al mes actual. |
 | **Nota rápida** | Un bloc de texto que se guarda solo. |
 | **Música en la pantalla de bloqueo** | Cuando el Mac está bloqueado y suena algo en Música, aparece un reproductor con la portada, el progreso y los botones de anterior / reproducir-pausa / siguiente. Desaparece al desbloquear o si se detiene la música. |
-| **Pantalla completa y letra** | Al tocar la portada en la pantalla de bloqueo, el reproductor ocupa toda la pantalla, como en el iPhone: portada grande, fondo con la portada desenfocada, fecha y hora arriba y los controles abajo. El botón ❝ muestra la letra sincronizada junto a la portada, resaltando la línea que suena; tocar una línea salta a ese momento. Tocar la portada o el botón ↘↖ vuelve al reproductor pequeño. Mientras está a pantalla completa, la pantalla no se apaga. |
+| **Pantalla completa y letra** | Al tocar la portada en la pantalla de bloqueo, el reproductor ocupa toda la pantalla, como en iOS 26: la portada (animada, si el álbum tiene animación en Apple Music) cubre toda la pantalla, incluso detrás de la foto de usuario y la contraseña, con la fecha y la hora arriba y los controles abajo. El botón ❝ muestra la letra sincronizada junto a la portada, resaltando la línea que suena; tocar una línea salta a ese momento. Con la letra abierta, el fondo se desenfoca para que se lea bien. Tocar la portada o el botón ↘↖ vuelve al reproductor pequeño. Mientras está a pantalla completa, la pantalla no se apaga. |
 
 ![Calendario en enero](vista-enero.png)
 
@@ -25,7 +25,7 @@ App nativa para macOS que convierte el notch del MacBook en un panel de widgets,
 
 Otros detalles:
 
-- No aparece en el Dock. Tiene un ícono en la barra de menús con **Abrir al iniciar sesión**, **Música en la pantalla de bloqueo** (para activarla o desactivarla) y **Salir**.
+- No aparece en el Dock. Tiene un ícono en la barra de menús con **Abrir al iniciar sesión**, **Música en la pantalla de bloqueo**, **Portada también detrás de la contraseña** (para activarlas o desactivarlas) y **Salir**.
 - En un Mac sin notch se muestra como una cápsula negra arriba al centro.
 - Funciona en todos los escritorios y sobre apps en pantalla completa.
 
@@ -68,6 +68,12 @@ Como es una API privada, una actualización de macOS puede romperla; en ese caso
 
 En pantalla completa, la ventana deja libre la franja inferior (230 pt), donde macOS muestra la foto de usuario y la contraseña, para que siempre se pueda desbloquear. Mientras está abierta, la app pide a macOS que no apague la pantalla (`IOPMAssertion` de tipo *PreventUserIdleDisplaySleep*) y lo suelta al volver al reproductor pequeño o al desbloquear.
 
+## Portada a toda pantalla y portadas animadas
+
+- **Detrás de la contraseña.** Ninguna ventana puede tapar la foto de usuario y la contraseña sin ocultarlas, pero macOS las dibuja sobre el fondo de pantalla. Por eso, mientras el reproductor está a pantalla completa, la app pone como fondo de pantalla la misma portada (con los mismos degradados) y la ventana encaja encima sin costuras. Al volver al reproductor pequeño, al desbloquear o al cerrar la app, devuelve el fondo original. Lo guarda antes de cambiarlo, así que si la app se cerrara de golpe, lo restaura la próxima vez que se abra. Se puede desactivar en el menú.
+- **Portada en alta resolución.** La de la app Música suele ser pequeña; la app busca el álbum en la API pública de búsqueda de iTunes y descarga la portada a 2000×2000.
+- **Portadas animadas.** La página pública del álbum en music.apple.com incluye los videos de la portada animada (`motionDetailSquare` / `motionDetailTall`, en HLS). Si el álbum tiene, se reproduce sin sonido y en bucle a toda pantalla. No es una API oficial: si Apple cambia su página, se muestra la portada fija.
+
 ## Letra
 
 La letra viene de [LRCLIB](https://lrclib.net), un servicio gratuito y abierto de letras sincronizadas: la app le envía el título, el artista, el álbum y la duración de la canción. Si LRCLIB no la tiene, usa la letra guardada dentro de la canción en Música (sin sincronizar). Apple Music no comparte con otras apps las letras de su catálogo.
@@ -83,6 +89,8 @@ NotchWidgets/
 │   ├── LockScreen.swift # puente con SkyLight para dibujar sobre la pantalla de bloqueo
 │   ├── LockPlayer.swift # reproductor de la pantalla de bloqueo: tarjeta, pantalla completa y letra
 │   ├── Lyrics.swift    # descarga y sincronización de letras (LRCLIB)
+│   ├── AlbumArt.swift  # portada en alta resolución y portada animada (iTunes / Apple Music)
+│   ├── Wallpaper.swift # pone y restaura el fondo de pantalla
 │   ├── Music.swift     # integración con Apple Music
 │   └── Views.swift     # forma del notch y widgets (SwiftUI)
 ├── vista-previa.png
@@ -100,6 +108,7 @@ NOTCH_MONTH=1 build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot ener
 NOTCH_LOCK=compact build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot bloqueo.png
 NOTCH_LOCK=full    build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot completa.png
 NOTCH_LOCK=lyrics  build/NotchWidgets.app/Contents/MacOS/NotchWidgets --snapshot letra.png
+build/NotchWidgets.app/Contents/MacOS/NotchWidgets --art-test "Feid" "FERXXOCALIPSIS" "Luna"
 ```
 
-Dibuja el notch abierto en un PNG (con una canción de prueba) y sale, sin abrir la app. `NOTCH_MONTH` mueve el calendario esa cantidad de meses y `NOTCH_LOCK` dibuja el reproductor de la pantalla de bloqueo (`compact`, `full` o `lyrics`) con una canción y una letra de prueba.
+Dibuja el notch abierto en un PNG (con una canción de prueba) y sale, sin abrir la app. `NOTCH_MONTH` mueve el calendario esa cantidad de meses y `NOTCH_LOCK` dibuja el reproductor de la pantalla de bloqueo (`compact`, `full` o `lyrics`) con una canción y una letra de prueba (`NOTCH_ART=imagen.jpg` usa esa portada). `--art-test` busca la portada grande y la animada de un álbum e imprime lo que encontró.
