@@ -155,13 +155,67 @@ struct HeaderRow: View {
 // MARK: - Widgets
 
 struct Card<Content: View>: View {
+    var background: AnyView? = nil
     @ViewBuilder var content: Content
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         content
             .padding(12)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background {
+                if let background {
+                    background.clipShape(shape)
+                } else {
+                    shape.fill(.white.opacity(0.08))
+                }
+            }
     }
+}
+
+/// Fondo de la tarjeta de música: la portada muy desenfocada y oscurecida (como el reproductor
+/// del iPhone), con fundido al cambiar de canción. Sin portada, el gris de siempre.
+struct ArtBackdrop: View {
+    @ObservedObject var music: MusicModel
+    var body: some View {
+        ZStack {
+            Color.white.opacity(0.08)
+            if let blur = music.artworkBlur {
+                // Color.clear fija el tamaño a la tarjeta; la imagen la llena sin desbordarla.
+                Color.clear
+                    .overlay {
+                        Image(nsImage: blur).resizable().interpolation(.medium).aspectRatio(contentMode: .fill)
+                            .saturation(1.3)
+                    }
+                    .overlay {
+                        LinearGradient(colors: [.black.opacity(0.42), .black.opacity(0.68)],
+                                       startPoint: .top, endPoint: .bottom)
+                    }
+                    .clipped()
+                .id(music.artworkID)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.35), value: music.artworkID)
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.06), lineWidth: 0.5))
+    }
+}
+
+/// Lo que se ve mientras no hay portada: neutro, como en Música (no un color llamativo).
+struct ArtPlaceholder: View {
+    var symbolSize: CGFloat
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(white: 0.28), Color(white: 0.18)], startPoint: .top, endPoint: .bottom)
+            Image(systemName: "music.note")
+                .font(.system(size: symbolSize, weight: .medium))
+                .foregroundStyle(.white.opacity(0.5))
+        }
+    }
+}
+
+extension MusicModel {
+    /// Color de la portada para teñir detalles; blanco si aún no hay.
+    var accentColor: Color { artworkAccent.map(Color.init(nsColor:)) ?? .white.opacity(0.85) }
 }
 
 struct CalendarCard: View {
@@ -285,18 +339,18 @@ struct MusicEars: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            CoverImage(music: music) {
-                Image(systemName: "music.note").foregroundStyle(.pink)
-            }
-            .frame(width: 20, height: 20)
-            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .frame(width: earWidth)
+            CoverImage(music: music) { ArtPlaceholder(symbolSize: 9) }
+                .frame(width: 22, height: 22)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .frame(width: earWidth)
             Spacer().frame(width: notchWidth)
+            // Las ondas con el color de la portada, como en la Dynamic Island.
             Image(systemName: "waveform")
-                .symbolEffect(.variableColor.iterative, options: .repeating)
-                .foregroundStyle(.pink)
+                .symbolEffect(.variableColor.iterative, options: .repeating, isActive: music.isPlaying)
+                .foregroundStyle(music.accentColor)
                 .font(.system(size: 13, weight: .semibold))
                 .frame(width: earWidth)
+                .animation(.easeInOut(duration: 0.4), value: music.artworkID)
         }
     }
 }
@@ -306,7 +360,7 @@ struct MusicCard: View {
     var isActive = true
 
     var body: some View {
-        Card {
+        Card(background: AnyView(ArtBackdrop(music: music))) {
             if music.needsPermission {
                 VStack(spacing: 8) {
                     Image(systemName: "lock.fill").foregroundStyle(.pink)
@@ -338,26 +392,24 @@ struct MusicCard: View {
     private var playing: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                CoverImage(music: music) {
-                    ZStack {
-                        Color.pink.opacity(0.25)
-                        Image(systemName: "music.note").foregroundStyle(.pink)
-                    }
-                }
-                .frame(width: 58, height: 58)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                CoverImage(music: music) { ArtPlaceholder(symbolSize: 20) }
+                    .frame(width: 60, height: 60)
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.4), radius: 6, y: 3)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(music.title)
                         .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
                     Text(music.artist)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.7))
                         .lineLimit(1)
                     Text(music.album)
                         .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.4))
+                        .foregroundStyle(.white.opacity(0.45))
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)

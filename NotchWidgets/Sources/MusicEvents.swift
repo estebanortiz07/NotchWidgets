@@ -31,17 +31,21 @@ enum MusicEvents {
         return perform(e, wait: false).1
     }
 
-    /// Nombre de la canción actual y los datos de su primera portada (si la tiene).
-    static func currentArtwork() -> (name: String?, data: Data?) {
+    /// Nombre de la canción actual, si es un archivo propio (no de Apple Music) y los datos de su
+    /// primera portada. En canciones de Apple Music ("URL track") Música a veces entrega la
+    /// portada de otra canción anterior, así que para esas la portada se toma del catálogo.
+    static func currentArtwork() -> (name: String?, isLocalFile: Bool, data: Data?) {
         let track = property("pTrk", of: .null())
         let name = get(property("pnam", of: track))?.stringValue
+        let cls = get(property("pcls", of: track))?.typeCodeValue
+        let isLocal = cls == code("cFlT") || cls == code("cShT")
         let art = NSAppleEventDescriptor.record().coerce(toDescriptorType: DescType(typeObjectSpecifier))!
         art.setDescriptor(NSAppleEventDescriptor(typeCode: code("cArt")), forKeyword: AEKeyword(keyAEDesiredClass))
         art.setDescriptor(NSAppleEventDescriptor(enumCode: DescType(formAbsolutePosition)), forKeyword: AEKeyword(keyAEKeyForm))
         art.setDescriptor(NSAppleEventDescriptor(int32: 1), forKeyword: AEKeyword(keyAEKeyData))
         art.setDescriptor(track, forKeyword: AEKeyword(keyAEContainer))
         let data = get(property("pRaw", of: art))?.data
-        return (name, data?.isEmpty == false ? data : nil)
+        return (name, isLocal, data?.isEmpty == false ? data : nil)
     }
 
     // MARK: - Piezas

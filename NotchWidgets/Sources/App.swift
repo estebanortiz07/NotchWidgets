@@ -330,6 +330,14 @@ private func snapshot(to path: String) {
     music.duration = 214; music.isPlaying = false
     // NOTCH_LOCK = compact | full | lyrics → dibuja el reproductor de la pantalla de bloqueo.
     let lockMode = ProcessInfo.processInfo.environment["NOTCH_LOCK"]
+    if lockMode == nil, let path = ProcessInfo.processInfo.environment["NOTCH_ART"], let img = NSImage(contentsOfFile: path) {
+        music.isPlaying = true
+        let env = ProcessInfo.processInfo.environment
+        music.title = env["NOTCH_TITLE"] ?? "ALMAS GEMELAS"; music.artist = env["NOTCH_ARTIST"] ?? "Myke Towers"
+        music.album = env["NOTCH_ALBUM"] ?? "ALMAS GEMELAS - Single"
+        music.setPreviewPosition(11)
+        music.setPreviewArtwork(img)
+    }
     var root = AnyView(NotchRootView(model: model, music: music).background(Color(white: 0.55)))
     var frameSize = size
     if let lockMode {

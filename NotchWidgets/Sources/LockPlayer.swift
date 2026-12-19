@@ -424,15 +424,9 @@ struct ArtworkView: View {
     var cornerRadius: CGFloat = 18
 
     var body: some View {
-        CoverImage(music: music) {
-            ZStack {
-                LinearGradient(colors: [.pink.opacity(0.6), .purple.opacity(0.5)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                Image(systemName: "music.note")
-                    .resizable().aspectRatio(contentMode: .fit)
-                    .padding(40)
-                    .foregroundStyle(.white.opacity(0.8))
-            }
+        GeometryReader { geo in
+            CoverImage(music: music) { ArtPlaceholder(symbolSize: geo.size.width * 0.32) }
+                .frame(width: geo.size.width, height: geo.size.height)
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
@@ -530,8 +524,7 @@ struct LockMusicView: View {
                         Color.black.opacity(0.3)
                     }
                 } else {
-                    LinearGradient(colors: [.pink.opacity(0.45), .purple.opacity(0.35)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                    Color(white: 0.16).opacity(0.6)
                 }
             }
             .id(music.artworkID)

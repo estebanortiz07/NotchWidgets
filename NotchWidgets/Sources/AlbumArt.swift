@@ -31,7 +31,7 @@ final class AlbumArtModel: ObservableObject {
 
     /// La clave es el álbum, no la canción: al pasar a otra canción del mismo álbum no se vuelve
     /// a buscar nada ni se cambia el video (sigue en bucle sin cortes).
-    static func key(artist: String, album: String, title: String) -> String {
+    nonisolated static func key(artist: String, album: String, title: String) -> String {
         album.isEmpty ? "\(artist)||\(title)" : "\(artist)|\(album)"
     }
 
@@ -68,7 +68,7 @@ final class AlbumArtModel: ObservableObject {
 
     // MARK: - Red
 
-    struct Item {
+    struct Item: Sendable {
         let collectionName: String?
         let artistName: String?
         let collectionViewUrl: String?
@@ -76,8 +76,7 @@ final class AlbumArtModel: ObservableObject {
     }
 
     private nonisolated static func fetch(artist: String, album: String, title: String) async -> Result {
-        let country = (Locale.current.region?.identifier ?? "US").lowercased()
-        guard let item = await findAlbum(artist: artist, album: album, title: title, country: country) else {
+        guard let item = await CatalogCache.shared.album(artist: artist, album: album, title: title) else {
             return Result()
         }
         var result = Result()
@@ -170,31 +169,69 @@ final class AlbumArtModel: ObservableObject {
         func matches(_ d: [String: Any]) -> Bool {
             sameAlbum(d["collectionName"] as? String ?? "", album) && sameArtist(artist, d["artistName"] as? String ?? "")
         }
+        /// De los que coinciden, el mejor: nombre idéntico antes que "(Deluxe)", y nunca una
+        /// versión instrumental/karaoke/acelerada si no es la que suena.
+        func best(_ list: [[String: Any]]) -> (hit: [String: Any], score: Int)? {
+            list.filter(matches)
+                .map { ($0, albumScore($0["collectionName"] as? String ?? "", album)) }
+                .max { $0.1 < $1.1 }
+        }
+        var fallback: [String: Any]?
 
         let mainArtist = artist.replacingOccurrences(of: #"(?i)\s+(feat\.?|ft\.?|featuring)\s+.*$|\s*[&,].*$"#,
                                                      with: "", options: .regularExpression)
 
-        // 1) Búsqueda de álbumes por nombre.
-        let albums = await search(["term": "\(mainArtist) \(album)", "entity": "album", "limit": "25", "country": country])
-        if let hit = albums.first(where: matches) { return item(hit) }
-
-        // 2) Todos los álbumes del artista (el buscador a veces no encuentra álbumes conocidos,
-        //    p. ej. "nadie sabe lo que va a pasar mañana" de Bad Bunny).
-        let artists = await search(["term": mainArtist, "entity": "musicArtist", "limit": "5", "country": country])
-        for a in artists where sameArtist(mainArtist, a["artistName"] as? String ?? "") {
-            guard let id = a["artistId"] as? Int else { continue }
-            let list = await lookup(["id": "\(id)", "entity": "album", "limit": "200", "country": country])
-            if let hit = list.first(where: { ($0["wrapperType"] as? String) == "collection" && matches($0) }) {
-                return item(hit)
-            }
+        // 1) Búsqueda de álbumes por nombre: casi siempre basta (una sola consulta).
+        // 2) y 3) arrancan solas si la 1 no responde en 0,35 s, en paralelo con ella (antes iban
+        //    una tras otra: hasta ~2 s). Si la 1 acierta, se cancelan, para no gastar el límite
+        //    de consultas por minuto de la API al pasar canciones rápido.
+        //    2) Todos los álbumes del artista (el buscador a veces no encuentra álbumes conocidos,
+        //       p. ej. "nadie sabe lo que va a pasar mañana" de Bad Bunny o "YHLQMDLG").
+        //    3) Por la canción, pero solo si es de ese mismo álbum.
+        let backup = Task { () -> (albums: [[String: Any]], songs: [[String: Any]]) in
+            try? await Task.sleep(for: .milliseconds(350))
+            if Task.isCancelled { return ([], []) }
+            async let list = artistAlbums(mainArtist, country: country)
+            async let songs = search(["term": "\(mainArtist) \(title)", "entity": "song", "limit": "25", "country": country])
+            return (await list, await songs)
         }
-
-        // 3) Por la canción, pero solo si es de ese mismo álbum.
-        let songs = await search(["term": "\(mainArtist) \(title)", "entity": "song", "limit": "25", "country": country])
+        let albums = await search(["term": "\(mainArtist) \(album)", "entity": "album", "limit": "25", "country": country])
+        if let b = best(albums) {
+            if b.score >= 2 { backup.cancel(); return item(b.hit) }
+            fallback = b.hit
+        }
+        let more = await backup.value
+        if let b = best(more.albums) {
+            if b.score >= 2 { return item(b.hit) }
+            fallback = fallback ?? b.hit
+        }
+        let songs = more.songs
         if let hit = songs.first(where: { matches($0) && normalize($0["trackName"] as? String ?? "", dropParentheses: true) == normalize(title, dropParentheses: true) }) {
             return item(hit)
         }
-        return nil
+        return fallback.map(item)
+    }
+
+    private nonisolated static func artistAlbums(_ name: String, country: String) async -> [[String: Any]] {
+        let artists = await search(["term": name, "entity": "musicArtist", "limit": "5", "country": country])
+        for a in artists where sameArtist(name, a["artistName"] as? String ?? "") {
+            guard let id = a["artistId"] as? Int else { continue }
+            let list = await lookup(["id": "\(id)", "entity": "album", "limit": "200", "country": country])
+            return list.filter { ($0["wrapperType"] as? String) == "collection" }
+        }
+        return []
+    }
+
+    private nonisolated static let variantWords = ["instrumental", "karaoke", "sped up", "slowed", "acapella",
+                                                   "a cappella", "8d audio", "remix", "en vivo", "live"]
+
+    /// 3 = mismo nombre; 2 = mismo nombre quitando paréntesis; 1 = es una variante (instrumental…).
+    nonisolated static func albumScore(_ found: String, _ wanted: String) -> Int {
+        let f = normalize(found), w = normalize(wanted)
+        if !f.isEmpty, f == w { return 3 }
+        guard sameAlbum(found, wanted) else { return 0 }
+        let lf = found.lowercased(), lw = wanted.lowercased()
+        return variantWords.contains { lf.contains($0) && !lw.contains($0) } ? 1 : 2
     }
 
     /// Lee el bloque `"motionDetailSquare": { "previewFrame": {...}, "video": "...m3u8" }` de la página.
@@ -400,5 +437,31 @@ struct MotionArtworkView: NSViewRepresentable {
             layer.add(anim, forKey: "fade")
             layer.opacity = target
         }
+    }
+}
+
+
+/// Resultados del catálogo de Apple por álbum, compartidos por el notch, la tarjeta de bloqueo y
+/// la pantalla completa. Si dos piden el mismo álbum a la vez, se hace una sola búsqueda.
+actor CatalogCache {
+    static let shared = CatalogCache()
+    private var done: [String: AlbumArtModel.Item?] = [:]
+    private var running: [String: Task<AlbumArtModel.Item?, Never>] = [:]
+
+    func album(artist: String, album: String, title: String) async -> AlbumArtModel.Item? {
+        let key = AlbumArtModel.key(artist: artist, album: album, title: title)
+        if let hit = done[key] { return hit }
+        if let task = running[key] { return await task.value }
+        let country = (Locale.current.region?.identifier ?? "US").lowercased()
+        let task = Task.detached(priority: .userInitiated) {
+            await AlbumArtModel.findAlbum(artist: artist, album: album, title: title, country: country)
+        }
+        running[key] = task
+        let item = await task.value
+        running[key] = nil
+        // Solo se guarda lo encontrado: si falló (o no había red), se vuelve a intentar otra vez.
+        if let item { done[key] = item }
+        if done.count > 300 { done.removeAll() }
+        return item
     }
 }
