@@ -243,3 +243,32 @@ final class BackdropView: NSView {
         layer.add(anim, forKey: "opacity")
     }
 }
+
+// MARK: - Imágenes del fondo, preparadas una vez
+
+/// La máscara y los degradados solo dependen del tamaño de la pantalla: se calculan una vez
+/// (en segundo plano al abrir la app) y se reutilizan cada vez que se bloquea el Mac.
+enum BackdropAssets {
+    struct Set: @unchecked Sendable {
+        let mask: CGImage?
+        let shade: CGImage?
+        let dim: CGImage?
+    }
+
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var cache: [String: Set] = [:]
+
+    private static func key(_ size: CGSize) -> String { "\(Int(size.width))x\(Int(size.height))" }
+
+    static func get(_ size: CGSize) -> Set {
+        lock.lock(); defer { lock.unlock() }
+        if let hit = cache[key(size)] { return hit }
+        let made = Set(mask: Backdrop.mask(screen: size), shade: Backdrop.shade(screen: size), dim: Backdrop.dim(screen: size))
+        cache[key(size)] = made
+        return made
+    }
+
+    static func prewarm(_ size: CGSize) {
+        DispatchQueue.global(qos: .utility).async { _ = get(size) }
+    }
+}

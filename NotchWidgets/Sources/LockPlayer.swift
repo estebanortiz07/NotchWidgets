@@ -45,6 +45,11 @@ final class LockScreenController {
     private var cancellables = Set<AnyCancellable>()
     private var awakeAssertion: IOPMAssertionID = 0
     private var syncTimer: Timer?
+    private var observers: [ImmediateObserver] = []
+    /// Mientras está bloqueado, mira cada poco si ya se desbloqueó (por si el aviso tarda).
+    private var unlockPoll: Timer?
+    private var sawLockedSession = false
+    private var activity: NSObjectProtocol?
 
     /// Portada fija actual (la de la animación, la grande o la de Música) y su fondo de pantalla.
     private var still: CGImage?
@@ -58,25 +63,12 @@ final class LockScreenController {
 
     init(music: MusicModel) {
         self.music = music
-        let dnc = DistributedNotificationCenter.default()
-        dnc.addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.isLocked = true
-                self.music.refresh()
-                self.loadArt()
-                self.motion.set(url: self.art.motion)   // se prepara antes de abrir la pantalla completa
-                self.update()
-            }
-        }
-        dnc.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.isLocked = false
-                self.update()
-                self.motion.set(url: nil)
-            }
-        }
+        // Entrega inmediata (si no, macOS retrasa el aviso de desbloqueo a esta app en segundo plano).
+        observers.append(ImmediateObserver("com.apple.screenIsLocked") { [weak self] _ in self?.locked() })
+        observers.append(ImmediateObserver("com.apple.screenIsUnlocked") { [weak self] _ in self?.unlocked() })
+        // Las imágenes del fondo se preparan una sola vez, en segundo plano, para que al
+        // bloquear el reproductor aparezca sin esperar.
+        if let screen = Self.targetScreen() { BackdropAssets.prewarm(screen.frame.size) }
 
         // @Published avisa antes de cambiar: por eso se lee el valor nuevo en el siguiente ciclo.
         func later(_ f: @escaping @MainActor (LockScreenController) -> Void) -> (Any) -> Void {
@@ -108,17 +100,77 @@ final class LockScreenController {
         ui.$isFull.removeDuplicates().sink(receiveValue: later { $0.fullScreenChanged() }).store(in: &cancellables)
     }
 
+    private static func targetScreen() -> NSScreen? {
+        NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main
+    }
+
+    private func locked() {
+        guard !isLocked else { return }
+        isLocked = true
+        // Sin App Nap mientras está bloqueado: los avisos y temporizadores llegan a tiempo.
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical], reason: "Reproductor en la pantalla de bloqueo")
+        music.refresh()
+        loadArt()
+        motion.set(url: art.motion)   // se prepara antes de abrir la pantalla completa
+        update()
+    }
+
+    private func unlocked() {
+        guard isLocked else { return }
+        isLocked = false
+        update()
+        motion.set(url: nil)
+        unlockPoll?.invalidate(); unlockPoll = nil
+        if let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
+    }
+
+    /// El aviso "screenIsUnlocked" puede llegar un instante después de que macOS ya quitó la
+    /// pantalla de bloqueo. El estado de la sesión cambia antes: se consulta 12 veces por segundo
+    /// (es una lectura barata) y en cuanto deja de estar bloqueada se quita el reproductor.
+    private func startUnlockPoll() {
+        unlockPoll?.invalidate()
+        sawLockedSession = false
+        let t = Timer(timeInterval: 1.0 / 12, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+                let lockedNow = (dict?["CGSSessionScreenIsLocked"] as? Bool) ?? false
+                if lockedNow { self.sawLockedSession = true }
+                else if self.sawLockedSession { self.unlocked() }
+            }
+        }
+        t.tolerance = 0.02
+        RunLoop.main.add(t, forMode: .common)
+        unlockPoll = t
+    }
+
     func update() {
         let shouldShow = isLocked && Self.isEnabled && music.hasTrack && SkyLightSpace.shared.isAvailable
         if shouldShow, windows.isEmpty {
             show()
+            startUnlockPoll()
         } else if !shouldShow, !windows.isEmpty {
-            ui.collapse()
-            for w in windows { w.orderOut(nil); w.close() }
+            unlockPoll?.invalidate(); unlockPoll = nil
+            // Primero se quitan de la pantalla, sin animación y en esta misma pasada;
+            // el resto (limpiar la interfaz, devolver el fondo) va después.
+            let closing = windows
+            NSAnimationContext.beginGrouping()
+            NSAnimationContext.current.duration = 0
+            for w in closing { w.alphaValue = 0; w.orderOut(nil) }
+            NSAnimationContext.endGrouping()
+            CATransaction.flush()
             windows = []
             backdrops = []
             setFullScreenActive(false)
-            WallpaperSwap.restoreIfNeeded(keeping: [wallpaperURL].compactMap { $0 })
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    for w in closing { w.contentView = nil; w.close() }
+                    guard let self else { return }
+                    self.ui.collapse()
+                    WallpaperSwap.restoreIfNeeded(keeping: [self.wallpaperURL].compactMap { $0 })
+                }
+            }
         }
     }
 
@@ -128,13 +180,12 @@ final class LockScreenController {
     }
 
     private func show() {
-        guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
+        guard let screen = Self.targetScreen() else { return }
         self.screen = screen
         let size = screen.frame.size
         let scale = screen.backingScaleFactor
-        let mask = Backdrop.mask(screen: size)
-        let shade = Backdrop.shade(screen: size)
-        let dim = Backdrop.dim(screen: size)
+        let assets = BackdropAssets.get(size)
+        let (mask, shade, dim) = (assets.mask, assets.shade, assets.dim)
         let regions = Backdrop.regions(in: size)
 
         func makeWindow(_ region: CGRect, interactive: Bool) -> (LockScreenWindow, BackdropView) {
@@ -147,6 +198,7 @@ final class LockScreenController {
             w.backgroundColor = .clear
             w.hasShadow = false
             w.isMovable = false
+            w.animationBehavior = .none          // aparece y se va al instante, sin el fundido de macOS
             w.ignoresMouseEvents = !interactive
             w.canBecomeVisibleWithoutLogin = true
             w.collectionBehavior = [.fullScreenAuxiliary, .stationary, .canJoinAllSpaces, .ignoresCycle]
@@ -327,18 +379,14 @@ struct ArtworkView: View {
     var cornerRadius: CGFloat = 18
 
     var body: some View {
-        Group {
-            if let art = music.artwork {
-                Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
-            } else {
-                ZStack {
-                    LinearGradient(colors: [.pink.opacity(0.6), .purple.opacity(0.5)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Image(systemName: "music.note")
-                        .resizable().aspectRatio(contentMode: .fit)
-                        .padding(40)
-                        .foregroundStyle(.white.opacity(0.8))
-                }
+        CoverImage(music: music) {
+            ZStack {
+                LinearGradient(colors: [.pink.opacity(0.6), .purple.opacity(0.5)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                Image(systemName: "music.note")
+                    .resizable().aspectRatio(contentMode: .fit)
+                    .padding(40)
+                    .foregroundStyle(.white.opacity(0.8))
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -424,18 +472,27 @@ struct LockMusicView: View {
     @ViewBuilder private var backdrop: some View {
         ZStack {
             Color.black.opacity(0.55)
-            if let art = music.artwork {
-                Image(nsImage: art)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .blur(radius: 40)
-                    .opacity(0.8)
-                Color.black.opacity(0.3)
-            } else {
-                LinearGradient(colors: [.pink.opacity(0.45), .purple.opacity(0.35)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            // Desenfocada de antemano (ver MusicModel.artworkBlur): un blur en vivo de este
+            // tamaño costaba GPU en cada fotograma.
+            Group {
+                if let blur = music.artworkBlur {
+                    ZStack {
+                        Image(nsImage: blur)
+                            .resizable()
+                            .interpolation(.medium)
+                            .aspectRatio(contentMode: .fill)
+                            .opacity(0.8)
+                        Color.black.opacity(0.3)
+                    }
+                } else {
+                    LinearGradient(colors: [.pink.opacity(0.45), .purple.opacity(0.35)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                }
             }
+            .id(music.artworkID)
+            .transition(.opacity)
         }
+        .animation(.easeInOut(duration: 0.35), value: music.artworkID)
     }
 }
 

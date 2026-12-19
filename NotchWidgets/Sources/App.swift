@@ -294,16 +294,16 @@ private func snapshot(to path: String) {
         music.isPlaying = true
         music.title = "Changes"; music.artist = "2Pac"; music.album = "Greatest Hits"; music.duration = 269
         music.setPreviewPosition(41)
-        music.artwork = NSImage(size: NSSize(width: 600, height: 600), flipped: false) { r in
+        music.setPreviewArtwork(NSImage(size: NSSize(width: 600, height: 600), flipped: false) { r in
             NSGradient(colors: [.systemIndigo, .systemPink, .systemOrange])?.draw(in: r, angle: 45)
             return true
-        }
+        })
         let ui = LockUIState()
         ui.isFull = lockMode != "compact" && lockMode != "1"
         ui.showLyrics = lockMode == "lyrics"
         let art = AlbumArtModel()
         if let path = ProcessInfo.processInfo.environment["NOTCH_ART"], let img = NSImage(contentsOfFile: path) {
-            music.artwork = img
+            music.setPreviewArtwork(img)
             art.setPreview(img)
         }
         let lyrics = LyricsModel()

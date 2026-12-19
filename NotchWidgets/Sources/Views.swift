@@ -264,12 +264,8 @@ struct MusicEars: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Group {
-                if let art = music.artwork {
-                    Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
-                } else {
-                    Image(systemName: "music.note").foregroundStyle(.pink)
-                }
+            CoverImage(music: music) {
+                Image(systemName: "music.note").foregroundStyle(.pink)
             }
             .frame(width: 20, height: 20)
             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -320,14 +316,10 @@ struct MusicCard: View {
     private var playing: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Group {
-                    if let art = music.artwork {
-                        Image(nsImage: art).resizable().aspectRatio(contentMode: .fill)
-                    } else {
-                        ZStack {
-                            Color.pink.opacity(0.25)
-                            Image(systemName: "music.note").foregroundStyle(.pink)
-                        }
+                CoverImage(music: music) {
+                    ZStack {
+                        Color.pink.opacity(0.25)
+                        Image(systemName: "music.note").foregroundStyle(.pink)
                     }
                 }
                 .frame(width: 58, height: 58)
@@ -371,6 +363,27 @@ struct MusicCard: View {
 }
 
 
+/// Portada de la canción con fundido suave al cambiar de canción.
+struct CoverImage<Placeholder: View>: View {
+    @ObservedObject var music: MusicModel
+    @ViewBuilder var placeholder: Placeholder
+
+    var body: some View {
+        ZStack {
+            Group {
+                if let art = music.artwork {
+                    Image(nsImage: art).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
+                } else {
+                    placeholder
+                }
+            }
+            .id(music.artworkID)
+            .transition(.opacity)
+        }
+        .animation(.easeInOut(duration: 0.3), value: music.artworkID)
+    }
+}
+
 // MARK: - Barra de progreso (se puede tocar o arrastrar para adelantar)
 
 /// Barra de reproducción: un clic salta a ese punto y arrastrar va mostrando el tiempo; al
@@ -387,7 +400,9 @@ struct SeekBar: View {
     @GestureState private var scrub: Double?
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+        // 4 veces por segundo mientras suena (y una animación lineal entre medias): la barra
+        // avanza continua en vez de a saltos. En pausa casi no se redibuja.
+        TimelineView(.periodic(from: .now, by: music.isPlaying ? 0.25 : 30)) { ctx in
             let live = music.position(at: ctx.date)
             let pos = scrub.map { $0 * music.duration } ?? live
             VStack(spacing: spacing) {
@@ -398,6 +413,7 @@ struct SeekBar: View {
                         Capsule().fill(.white.opacity(trackOpacity))
                         Capsule().fill(.white)
                             .frame(width: w * fraction)
+                            .animation(scrub == nil ? .linear(duration: 0.25) : nil, value: fraction)
                     }
                     .frame(height: scrub == nil ? barHeight : barHeight * 1.8)
                     .frame(maxHeight: .infinity)          // centrada en una zona más alta, fácil de tocar

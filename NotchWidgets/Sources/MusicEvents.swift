@@ -1,0 +1,85 @@
+import Foundation
+import Carbon
+
+/// Órdenes directas a Música con Apple Events, sin pasar por AppleScript.
+///
+/// Son mucho más rápidas (no hay que compilar ni interpretar nada) y van por su propia cola:
+/// mientras Música tarda en entregar una portada, reproducir/pausar o cambiar de canción
+/// responden igual al instante.
+enum MusicEvents {
+    /// Botones y saltos.
+    static let controls = DispatchQueue(label: "notchwidgets.controls", qos: .userInteractive)
+    /// Portadas (pueden tardar si Música la está descargando).
+    static let artwork = DispatchQueue(label: "notchwidgets.artwork", qos: .userInitiated)
+
+    enum Command: String { case playPause = "PlPs", next = "Next", previous = "Prev" }
+
+    static func code(_ s: String) -> FourCharCode { s.utf8.reduce(0) { ($0 << 8) | FourCharCode($1) } }
+
+    /// Envía una orden de reproducción. Devuelve el código de error (-1743: falta el permiso).
+    @discardableResult
+    static func send(_ command: Command) -> Int? {
+        perform(event("hook", command.rawValue), wait: false).1
+    }
+
+    /// Salta a un segundo de la canción actual.
+    @discardableResult
+    static func setPosition(_ seconds: Double) -> Int? {
+        let e = event("core", "setd")
+        e.setParam(property("pPos", of: .null()), forKeyword: AEKeyword(keyDirectObject))
+        e.setParam(NSAppleEventDescriptor(double: seconds), forKeyword: code("data"))
+        return perform(e, wait: false).1
+    }
+
+    /// Nombre de la canción actual y los datos de su primera portada (si la tiene).
+    static func currentArtwork() -> (name: String?, data: Data?) {
+        let track = property("pTrk", of: .null())
+        let name = get(property("pnam", of: track))?.stringValue
+        let art = NSAppleEventDescriptor.record().coerce(toDescriptorType: DescType(typeObjectSpecifier))!
+        art.setDescriptor(NSAppleEventDescriptor(typeCode: code("cArt")), forKeyword: AEKeyword(keyAEDesiredClass))
+        art.setDescriptor(NSAppleEventDescriptor(enumCode: DescType(formAbsolutePosition)), forKeyword: AEKeyword(keyAEKeyForm))
+        art.setDescriptor(NSAppleEventDescriptor(int32: 1), forKeyword: AEKeyword(keyAEKeyData))
+        art.setDescriptor(track, forKeyword: AEKeyword(keyAEContainer))
+        let data = get(property("pRaw", of: art))?.data
+        return (name, data?.isEmpty == false ? data : nil)
+    }
+
+    // MARK: - Piezas
+
+    private static func get(_ spec: NSAppleEventDescriptor) -> NSAppleEventDescriptor? {
+        let e = event("core", "getd")
+        e.setParam(spec, forKeyword: AEKeyword(keyDirectObject))
+        return perform(e, wait: true).0?.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))
+    }
+
+    private static func property(_ prop: String, of container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
+        let spec = NSAppleEventDescriptor.record().coerce(toDescriptorType: DescType(typeObjectSpecifier))!
+        spec.setDescriptor(NSAppleEventDescriptor(typeCode: DescType(cProperty)), forKeyword: AEKeyword(keyAEDesiredClass))
+        spec.setDescriptor(NSAppleEventDescriptor(enumCode: DescType(formPropertyID)), forKeyword: AEKeyword(keyAEKeyForm))
+        spec.setDescriptor(NSAppleEventDescriptor(typeCode: code(prop)), forKeyword: AEKeyword(keyAEKeyData))
+        spec.setDescriptor(container, forKeyword: AEKeyword(keyAEContainer))
+        return spec
+    }
+
+    private static func event(_ cls: String, _ id: String) -> NSAppleEventDescriptor {
+        NSAppleEventDescriptor(eventClass: code(cls), eventID: code(id),
+                               targetDescriptor: NSAppleEventDescriptor(bundleIdentifier: MusicModelID.bundleID),
+                               returnID: AEReturnID(kAutoGenerateReturnID),
+                               transactionID: AETransactionID(kAnyTransactionID))
+    }
+
+    private static func perform(_ e: NSAppleEventDescriptor, wait: Bool) -> (NSAppleEventDescriptor?, Int?) {
+        do {
+            let reply = try e.sendEvent(options: wait ? [.waitForReply] : [.noReply], timeout: wait ? 6 : 2)
+            if let err = reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber)), err.int32Value != 0 {
+                return (nil, Int(err.int32Value))
+            }
+            return (reply, nil)
+        } catch {
+            return (nil, (error as NSError).code)
+        }
+    }
+}
+
+/// Identificador de Música sin depender del actor principal.
+enum MusicModelID { static let bundleID = "com.apple.Music" }

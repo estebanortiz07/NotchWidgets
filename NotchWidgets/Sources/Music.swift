@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import ImageIO
 
 /// Estado de la app Música (Apple Music).
 /// - La info de la canción llega gratis por la notificación "com.apple.Music.playerInfo".
@@ -12,6 +14,10 @@ final class MusicModel: ObservableObject {
     @Published var albumArtist = ""
     @Published var isPlaying = false
     @Published var artwork: NSImage?
+    /// La misma portada, pequeña y ya desenfocada (fondo del widget de bloqueo, sin blur en vivo).
+    @Published private(set) var artworkBlur: NSImage?
+    /// Cambia con cada portada nueva (para el fundido entre portadas).
+    @Published private(set) var artworkID = 0
     @Published var duration: Double = 0
     @Published var needsPermission = false
 
@@ -19,6 +25,12 @@ final class MusicModel: ObservableObject {
     private var basePosition: Double = 0
     private var baseDate = Date()
     private var artworkKey = ""
+    /// Huella y álbum de la portada que se ve, para detectar cuando Música entrega la anterior.
+    private var shownArtHash = ""
+    private var shownArtAlbum = ""
+    private var artRetry: DispatchWorkItem?
+    private var artGuard: DispatchWorkItem?
+    private var observers: [ImmediateObserver] = []
     /// Último salto: una lectura de Música pedida antes de él traería la posición vieja.
     private var lastSeek = Date.distantPast
 
@@ -35,12 +47,11 @@ final class MusicModel: ObservableObject {
     }
 
     init() {
-        DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.Music.playerInfo"), object: nil, queue: .main
-        ) { [weak self] note in
-            let info = note.userInfo ?? [:]
-            MainActor.assumeIsolated { self?.handle(info) }
-        }
+        // Entrega inmediata: por defecto macOS retrasa estos avisos a las apps en segundo plano.
+        observers.append(ImmediateObserver("com.apple.Music.playerInfo") { [weak self] info in
+            self?.handle(info)
+        })
+        Self.queue.async { Self.warmUp() }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -68,6 +79,7 @@ final class MusicModel: ObservableObject {
 
         if trackChanged {
             basePosition = 0; baseDate = Date()
+            loadArtworkIfNeeded()
         } else if wasPlaying != isPlaying {
             // Congela o reanuda el avance local en el punto actual.
             basePosition = position(); baseDate = Date()
@@ -77,25 +89,28 @@ final class MusicModel: ObservableObject {
 
     private func clear() {
         title = ""; artist = ""; album = ""; albumArtist = ""
-        isPlaying = false; artwork = nil; duration = 0
+        isPlaying = false; duration = 0
         basePosition = 0; artworkKey = ""
+        artRetry?.cancel(); artGuard?.cancel()
+        setArtwork(nil, blur: nil, hash: "", album: "")
     }
 
     // MARK: - AppleScript
+
+    private nonisolated static let refreshScript = """
+    tell application "Music"
+        if player state is stopped then return "stopped"
+        set t to current track
+        return (player state as text) & linefeed & (name of t) & linefeed & (artist of t) & linefeed & (album of t) & linefeed & ((duration of t) as text) & linefeed & ((player position) as text) & linefeed & (album artist of t)
+    end tell
+    """
 
     /// Lee el estado completo. Solo si Música ya está abierta (para no abrirla).
     /// AppleScript corre en una cola aparte: así nunca frena las animaciones.
     func refresh() {
         guard isMusicRunning else { clear(); return }
-        let script = """
-        tell application "Music"
-            if player state is stopped then return "stopped"
-            set t to current track
-            return (player state as text) & linefeed & (name of t) & linefeed & (artist of t) & linefeed & (album of t) & linefeed & ((duration of t) as text) & linefeed & ((player position) as text) & linefeed & (album artist of t)
-        end tell
-        """
         let asked = Date()
-        runAsync(script) { [weak self] desc in
+        runAsync(Self.refreshScript) { [weak self] desc in
             guard let self, let result = desc?.stringValue else { return }
             if result == "stopped" { self.clear(); return }
             let parts = result.components(separatedBy: "\n")
@@ -118,26 +133,144 @@ final class MusicModel: ObservableObject {
         }
     }
 
+    private var albumID: String { AlbumArtModel.normalize(albumArtist.isEmpty ? artist : albumArtist) + "|" + AlbumArtModel.normalize(album) }
+
+    /// Pide la portada de la canción actual. Música a veces entrega todavía la de la canción
+    /// anterior (sobre todo con canciones de Apple Music que se están descargando): si llega la
+    /// misma imagen con otro álbum, se vuelve a pedir unas veces; mientras tanto no se deja
+    /// la portada vieja puesta, y si Música no la tiene, se busca en el catálogo de Apple.
     private func loadArtworkIfNeeded() {
+        guard !title.isEmpty else { return }
         let key = "\(title)|\(artist)|\(album)"
         guard key != artworkKey else { return }
         artworkKey = key
-        let script = """
-        tell application "Music"
-            try
-                return raw data of artwork 1 of current track
-            end try
-        end tell
-        """
-        runAsync(script) { [weak self] desc in
-            guard let self, self.artworkKey == key else { return }
-            self.artwork = (desc?.data).flatMap { NSImage(data: $0) }
+        artRetry?.cancel(); artGuard?.cancel()
+        let album = albumID
+        if album != shownArtAlbum, artwork != nil {
+            // Si en un momento no llega la portada nueva, mejor sin portada que con la equivocada.
+            let g = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.artworkKey == key, self.shownArtAlbum != album else { return }
+                    // Se quita la imagen pero se recuerda su huella, para seguir reconociéndola si Música la repite.
+                    self.artwork = nil; self.artworkBlur = nil; self.artworkID &+= 1
+                }
+            }
+            artGuard = g
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: g)
+        }
+        fetchArtwork(key: key, album: album, attempt: 0)
+    }
+
+    private static let retryDelays: [Double] = [0.25, 0.5, 0.8, 1.2, 2, 3]
+
+    private func fetchArtwork(key: String, album: String, attempt: Int) {
+        let title = self.title
+        MusicEvents.artwork.async {
+            // Comprueba que sigue sonando la misma canción y prepara la imagen aquí, fuera del hilo principal.
+            let (name, data) = MusicEvents.currentArtwork()
+            let art = (name == title ? data : nil).flatMap(Self.prepareArtwork)
+            let prepared = art
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self, self.artworkKey == key else { return }
+                    let stale = prepared.map { $0.hash == self.shownArtHash && album != self.shownArtAlbum } ?? true
+                    if let prepared, !stale {
+                        self.setArtwork(prepared.image, blur: prepared.blur, hash: prepared.hash, album: album)
+                        return
+                    }
+                    if attempt < Self.retryDelays.count {
+                        let w = DispatchWorkItem { [weak self] in
+                            MainActor.assumeIsolated { self?.fetchArtwork(key: key, album: album, attempt: attempt + 1) }
+                        }
+                        self.artRetry = w
+                        DispatchQueue.main.asyncAfter(deadline: .now() + Self.retryDelays[attempt], execute: w)
+                    } else if let prepared {
+                        // Siempre la misma imagen: será que de verdad comparten portada.
+                        self.setArtwork(prepared.image, blur: prepared.blur, hash: prepared.hash, album: album)
+                    } else {
+                        self.loadCatalogArtwork(key: key, album: album)
+                    }
+                }
+            }
         }
     }
 
-    func playPause() { control("playpause"); isPlayingToggledLocally() }
-    func next() { control("next track") }
-    func previous() { control("previous track") }
+    /// Último recurso: la portada del álbum en el catálogo de Apple (600×600).
+    private func loadCatalogArtwork(key: String, album: String) {
+        let artist = albumArtist.isEmpty ? self.artist : albumArtist, albumName = self.album, title = self.title
+        let country = (Locale.current.region?.identifier ?? "US").lowercased()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let item = await AlbumArtModel.findAlbum(artist: artist, album: albumName, title: title, country: country),
+                  let small = item.artworkUrl100,
+                  let url = URL(string: small.replacingOccurrences(of: "100x100bb", with: "600x600bb")),
+                  let (data, _) = try? await URLSession.shared.data(from: url),
+                  let prepared = Self.prepareArtwork(data) else { return }
+            let p = prepared
+            await MainActor.run { [weak self] in
+                guard let self, self.artworkKey == key else { return }
+                self.setArtwork(p.image, blur: p.blur, hash: p.hash, album: album)
+            }
+        }
+    }
+
+    private func setArtwork(_ image: NSImage?, blur: NSImage?, hash: String, album: String) {
+        artGuard?.cancel()
+        shownArtHash = hash; shownArtAlbum = album
+        guard image !== artwork else { return }
+        artwork = image
+        artworkBlur = blur
+        artworkID &+= 1
+    }
+
+    struct PreparedArt: @unchecked Sendable {
+        let image: NSImage
+        let blur: NSImage?
+        let hash: String
+    }
+
+    /// Decodifica la portada a un tamaño razonable (≤1000 px) y prepara la versión desenfocada.
+    /// Así el hilo principal nunca decodifica imágenes grandes mientras anima.
+    nonisolated static func prepareArtwork(_ data: Data) -> PreparedArt? {
+        guard !data.isEmpty, let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1000,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        return PreparedArt(image: image, blur: blurred(cg), hash: hash)
+    }
+
+    /// Versión diminuta y desenfocada: se ve igual que un blur grande y no cuesta nada dibujarla.
+    private nonisolated static func blurred(_ cg: CGImage) -> NSImage? {
+        let side = 48
+        guard let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let small = ctx.makeImage() else { return nil }
+        let ci = CIImage(cgImage: small).clampedToExtent()
+            .applyingGaussianBlur(sigma: 3.5)
+            .cropped(to: CGRect(x: 0, y: 0, width: side, height: side))
+        guard let out = ciContext.createCGImage(ci, from: ci.extent) else { return nil }
+        return NSImage(cgImage: out, size: NSSize(width: side, height: side))
+    }
+
+    private nonisolated static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    func playPause() { control(.playPause); isPlayingToggledLocally() }
+    func next() { control(.next) }
+    func previous() { control(.previous) }
+
+    /// Solo para el modo de prueba (--snapshot).
+    func setPreviewArtwork(_ image: NSImage) {
+        guard let data = image.tiffRepresentation, let p = Self.prepareArtwork(data) else { return }
+        setArtwork(p.image, blur: p.blur, hash: p.hash, album: "")
+    }
 
     /// Solo para el modo de prueba (--snapshot).
     func setPreviewPosition(_ seconds: Double) { basePosition = seconds; baseDate = Date() }
@@ -146,9 +279,7 @@ final class MusicModel: ObservableObject {
     func seek(to seconds: Double) {
         guard isMusicRunning else { return }
         let target = min(max(seconds, 0), max(duration - 0.5, 0))
-        // AppleScript necesita punto decimal, sea cual sea el idioma del sistema.
-        let value = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), target)
-        runAsync("tell application \"Music\" to set player position to \(value)") { _ in }
+        MusicEvents.controls.async { MusicEvents.setPosition(target) }
         lastSeek = Date()
         objectWillChange.send()          // redibuja ya la barra y la letra
         basePosition = target; baseDate = Date()
@@ -183,10 +314,19 @@ final class MusicModel: ObservableObject {
         isPlaying.toggle()
     }
 
-    private func control(_ command: String) {
+    /// Las órdenes van directas por Apple Events (ver MusicEvents): no esperan a nada.
+    private func control(_ command: MusicEvents.Command) {
         guard isMusicRunning else { openMusic(); return }
-        runAsync("tell application \"Music\" to \(command)") { [weak self] _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self?.refresh() }
+        MusicEvents.controls.async {
+            let code = MusicEvents.send(command)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self else { return }
+                    let needs = code == -1743
+                    if self.needsPermission != needs { self.needsPermission = needs }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.refresh() }
+                }
+            }
         }
     }
 
@@ -195,17 +335,36 @@ final class MusicModel: ObservableObject {
     /// Todas las llamadas de AppleScript pasan por esta única cola, una a la vez.
     private nonisolated static let queue = DispatchQueue(label: "notchwidgets.applescript", qos: .userInitiated)
 
-    /// Devuelve el resultado y, si hubo error, su código.
-    private nonisolated static func execute(_ source: String) -> (NSAppleEventDescriptor?, Int?) {
+    /// Scripts ya compilados (solo se usan desde `queue`): compilar cuesta más que ejecutar.
+    private nonisolated(unsafe) static var compiled: [String: NSAppleScript] = [:]
+
+    /// Devuelve el resultado y, si hubo error, su código. Solo desde `queue`.
+    private nonisolated static func execute(_ source: String, cache: Bool = true) -> (NSAppleEventDescriptor?, Int?) {
         var error: NSDictionary?
-        let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
+        let script: NSAppleScript?
+        if cache, let hit = compiled[source] {
+            script = hit
+        } else {
+            script = NSAppleScript(source: source)
+            if cache, let script, script.compileAndReturnError(nil) { compiled[source] = script }
+        }
+        let result = script?.executeAndReturnError(&error)
         if let code = error?[NSAppleScript.errorNumber] as? Int { return (nil, code) }
         return (result, nil)
     }
 
-    private func runAsync(_ source: String, then done: @escaping @MainActor (NSAppleEventDescriptor?) -> Void) {
+    /// Compila de antemano los scripts que más se usan, para que el primer toque ya sea rápido.
+    private nonisolated static func warmUp() {
+        for source in [refreshScript] {
+            if compiled[source] == nil, let s = NSAppleScript(source: source), s.compileAndReturnError(nil) {
+                compiled[source] = s
+            }
+        }
+    }
+
+    private func runAsync(_ source: String, cache: Bool = true, then done: @escaping @MainActor (NSAppleEventDescriptor?) -> Void) {
         Self.queue.async {
-            let (result, code) = Self.execute(source)
+            let (result, code) = Self.execute(source, cache: cache)
             nonisolated(unsafe) let r = result
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
@@ -221,5 +380,31 @@ final class MusicModel: ObservableObject {
     /// AppleScript usa la coma decimal del idioma del sistema ("245,3").
     private static func number(_ s: String) -> Double {
         Double(s.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)) ?? 0
+    }
+}
+
+/// Escucha un aviso distribuido de macOS con entrega inmediata. Con la forma habitual
+/// (`addObserver(forName:…)`) macOS retiene los avisos mientras la app no está al frente,
+/// y esta app nunca lo está: por eso a veces llegaban tarde.
+final class ImmediateObserver: NSObject {
+    private let block: @MainActor ([AnyHashable: Any]) -> Void
+
+    init(_ name: String, _ block: @escaping @MainActor ([AnyHashable: Any]) -> Void) {
+        self.block = block
+        super.init()
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(fire(_:)), name: Notification.Name(name), object: nil,
+            suspensionBehavior: .deliverImmediately)
+    }
+
+    deinit { DistributedNotificationCenter.default().removeObserver(self) }
+
+    @objc private func fire(_ note: Notification) {
+        nonisolated(unsafe) let info = note.userInfo ?? [:]
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { block(info) }
+        } else {
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.block(info) } }
+        }
     }
 }
