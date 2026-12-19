@@ -50,28 +50,47 @@ struct NotchRootView: View {
     private var topRadius: CGFloat { model.isExpanded ? 14 : 6 }
     private var bottomRadius: CGFloat { model.isExpanded ? 30 : 10 }
 
+    /// Abrir: un poco de rebote. Cerrar: más rápido y sin rebote, para que se sienta ágil.
+    private static let openSpring = Animation.spring(response: 0.36, dampingFraction: 0.8)
+    private static let closeSpring = Animation.spring(response: 0.28, dampingFraction: 0.95)
+
     var body: some View {
+        let open = model.isExpanded
         ZStack(alignment: .top) {
             NotchShape(topRadius: topRadius, bottomRadius: bottomRadius)
                 .fill(.black)
                 .frame(width: size.width + topRadius * 2, height: size.height)
-                .shadow(color: .black.opacity(model.isExpanded ? 0.45 : 0), radius: 12, y: 4)
+                .shadow(color: .black.opacity(open ? 0.45 : 0), radius: 12, y: 4)
 
-            Group {
-                if model.isExpanded {
-                    ExpandedView(model: model, music: music)
-                        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .top)))
-                } else if showMusicEars {
+            ZStack(alignment: .top) {
+                // El contenido abierto vive siempre (no se crea ni se destruye en cada apertura,
+                // que era lo más caro); solo se muestra u oculta.
+                ExpandedView(model: model, music: music, isActive: open)
+                    .frame(width: model.expandedSize.width, height: model.expandedSize.height, alignment: .top)
+                    .compositingGroup()
+                    .opacity(open ? 1 : 0)
+                    .scaleEffect(open ? 1 : 0.97, anchor: .top)
+                    // Al cerrar se apaga enseguida, antes de que el notch se encoja; al abrir
+                    // aparece cuando el notch ya está creciendo.
+                    .animation(open ? .easeOut(duration: 0.2).delay(0.07) : .easeIn(duration: 0.08), value: open)
+                    .allowsHitTesting(open)
+                    .accessibilityHidden(!open)
+
+                if showMusicEars && !open {
                     MusicEars(music: music, notchWidth: model.notchSize.width, earWidth: earWidth)
                         .frame(height: model.notchSize.height)
-                        .transition(.opacity)
+                        .transition(.opacity.animation(.easeInOut(duration: 0.15)))
                 }
             }
+            // Todo el contenido queda recortado a la forma negra: nada puede asomarse fuera
+            // mientras el notch se abre o se cierra.
             .frame(width: size.width, height: size.height, alignment: .top)
+            .clipShape(UnevenRoundedRectangle(bottomLeadingRadius: bottomRadius, bottomTrailingRadius: bottomRadius,
+                                              style: .continuous))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .animation(.spring(response: 0.4, dampingFraction: 0.78), value: model.isExpanded)
-        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: showMusicEars)
+        .animation(open ? Self.openSpring : Self.closeSpring, value: open)
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: showMusicEars)
         .preferredColorScheme(.dark)
     }
 }
@@ -81,6 +100,8 @@ struct NotchRootView: View {
 struct ExpandedView: View {
     @ObservedObject var model: NotchModel
     @ObservedObject var music: MusicModel
+    /// false mientras el notch está cerrado: la barra de progreso deja de actualizarse.
+    var isActive = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -89,7 +110,7 @@ struct ExpandedView: View {
                 .padding(.horizontal, 26)
 
             HStack(spacing: 10) {
-                MusicCard(music: music)
+                MusicCard(music: music, isActive: isActive)
                     .frame(width: 250)
                 CalendarCard(model: model)
                     .frame(width: 240)
@@ -282,6 +303,7 @@ struct MusicEars: View {
 
 struct MusicCard: View {
     @ObservedObject var music: MusicModel
+    var isActive = true
 
     var body: some View {
         Card {
@@ -341,7 +363,8 @@ struct MusicCard: View {
                 Spacer(minLength: 0)
             }
 
-            SeekBar(music: music, barHeight: 4, trackOpacity: 0.15, labelSize: 9, labelOpacity: 0.45, spacing: 2)
+            SeekBar(music: music, barHeight: 4, trackOpacity: 0.15, labelSize: 9, labelOpacity: 0.45, spacing: 2,
+                    isActive: isActive)
 
             HStack(spacing: 22) {
                 Button { music.previous() } label: { Image(systemName: "backward.fill") }
@@ -395,6 +418,8 @@ struct SeekBar: View {
     var labelSize: CGFloat = 11
     var labelOpacity: Double = 0.6
     var spacing: CGFloat = 4
+    /// false si no se ve (notch cerrado): no se redibuja.
+    var isActive = true
 
     /// Fracción (0…1) mientras se arrastra; nil si no.
     @GestureState private var scrub: Double?
@@ -402,7 +427,7 @@ struct SeekBar: View {
     var body: some View {
         // 4 veces por segundo mientras suena (y una animación lineal entre medias): la barra
         // avanza continua en vez de a saltos. En pausa casi no se redibuja.
-        TimelineView(.periodic(from: .now, by: music.isPlaying ? 0.25 : 30)) { ctx in
+        TimelineView(.periodic(from: .now, by: music.isPlaying && isActive ? 0.25 : 3600)) { ctx in
             let live = music.position(at: ctx.date)
             let pos = scrub.map { $0 * music.duration } ?? live
             VStack(spacing: spacing) {

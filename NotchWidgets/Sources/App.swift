@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 import SwiftUI
 import AVFoundation
 import CoreImage
@@ -102,6 +103,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.layout() }
         }
 
+        if let i = CommandLine.arguments.firstIndex(of: "--notch-anim-test"), i + 1 < CommandLine.arguments.count {
+            notchAnimTest(dir: CommandLine.arguments[i + 1])
+            return
+        }
+
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateHover() }
         }
@@ -176,7 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !model.isExpanded {
             let w = model.notchSize.width + 24, h = model.notchSize.height + 6
             let hot = CGRect(x: midX - w / 2, y: top - h, width: w, height: h)
-            schedule(hot.contains(p), delay: 0.12) { [weak self] in
+            schedule(hot.contains(p), delay: 0.1) { [weak self] in
                 guard let self, hot.contains(NSEvent.mouseLocation) else { return }
                 self.setExpanded(true)
             }
@@ -184,7 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let s = model.expandedSize
             let w = s.width + 40, h = s.height + 24
             let area = CGRect(x: midX - w / 2, y: top - h, width: w, height: h)
-            schedule(!area.contains(p), delay: 0.3) { [weak self] in
+            schedule(!area.contains(p), delay: 0.18) { [weak self] in
                 guard let self, !area.contains(NSEvent.mouseLocation) else { return }
                 self.setExpanded(false)
             }
@@ -218,6 +224,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !expanded { model.calendarMonthOffset = 0 } // al cerrar vuelve al mes actual
         model.isExpanded = expanded
         panel.ignoresMouseEvents = !expanded
+    }
+
+    /// Prueba: abre y cierra el notch solo y guarda capturas de la zona del notch cada ~16 ms.
+    private func notchAnimTest(dir: String) {
+        guard let screen = model.screen else { return }
+        let size = model.windowSize
+        let region = CGRect(x: screen.frame.midX - size.width / 2, y: 0, width: size.width, height: size.height)
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            self.setExpanded(true)
+            try? await Task.sleep(for: .seconds(1.2))
+            let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content?.displays.first(where: { $0.displayID == (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }) else {
+                print("sin pantalla"); NSApp.terminate(nil); return
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let cfg = SCStreamConfiguration()
+            cfg.sourceRect = region
+            cfg.width = Int(region.width); cfg.height = Int(region.height)
+            cfg.showsCursor = false
+            _ = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)   // calienta
+            _ = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            self.setExpanded(false)
+            let start = Date()
+            var n = 0
+            while Date().timeIntervalSince(start) < 0.5 {
+                let t = Date().timeIntervalSince(start)
+                if let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg),
+                   let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: String(format: "%@/f%02d-%03dms.png", dir, n, Int(t * 1000))) as CFURL, "public.png" as CFString, 1, nil) {
+                    CGImageDestinationAddImage(dest, img, nil); CGImageDestinationFinalize(dest)
+                    n += 1
+                }
+            }
+            print("capturas:", n)
+            NSApp.terminate(nil)
+        }
     }
 
     // MARK: - Menú de la barra
@@ -324,7 +366,8 @@ private func snapshot(to path: String) {
         // con la misma imagen; con letra, el oscurecido solo donde hay ventanas (máscara).
         let still = art.hiRes?.cgImage(forProposedRect: nil, context: nil, hints: nil)
             ?? music.artwork?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        let wall = Backdrop.composite(still: still, background: .black, screen: screen, scale: 1)
+        let wall = Backdrop.composite(still: still, band: still.flatMap { Backdrop.blurBand($0, screen: screen) },
+                                      background: .black, screen: screen, scale: 1)
         var scene = wall
         if ui.isFull, ui.showLyrics, let wall, let dim = Backdrop.dim(screen: screen), let mask = Backdrop.mask(screen: screen),
            let ctx = CGContext(data: nil, width: wall.width, height: wall.height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -388,7 +431,8 @@ private func backdropTest(still path: String, out: String) {
     let player = AVPlayer()
     let mask = Backdrop.mask(screen: screen), shade = Backdrop.shade(screen: screen), dim = Backdrop.dim(screen: screen)
     let regions = Backdrop.regions(in: screen)
-    guard let wall = Backdrop.composite(still: still, background: .black, screen: screen, scale: 1),
+    let band = Backdrop.blurBand(still, screen: screen)
+    guard let wall = Backdrop.composite(still: still, band: band, background: .black, screen: screen, scale: 1),
           let ctx = CGContext(data: nil, width: Int(screen.width), height: Int(screen.height), bitsPerComponent: 8, bytesPerRow: 0,
                               space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
     else { return }
@@ -404,7 +448,7 @@ private func backdropTest(still path: String, out: String) {
     }()
     for region in [regions.main, regions.left, regions.right] {
         let v = BackdropView(region: region, screen: screen, scale: 1, player: player, mask: mask, shade: shade, dim: dim)
-        v.setStill(tint ? red : still, background: .black, animated: false)
+        v.setStill(tint ? red : still, band: tint ? nil : band, background: .black, animated: false)
         v.setVisible(true)
         v.setDimmed(dimmed)
         v.layer?.sublayers?.first?.removeAllAnimations()
@@ -425,6 +469,10 @@ private func backdropTest(still path: String, out: String) {
 private func motionTest(url: String, out: String) {
     guard let u = URL(string: url) else { return }
     let motion = MotionPlayer()
+    var bands = 0
+    var lastBand: CGImage?
+    motion.screenSize = CGSize(width: 1470, height: 956)
+    motion.onBand = { b in bands += 1; lastBand = b }
     motion.set(url: u)
     motion.setPlaying(true)
     let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
@@ -440,6 +488,11 @@ private func motionTest(url: String, out: String) {
     print("listo para mostrar en:", readyAt.map { String(format: "%.1f s", $0) } ?? "nunca")
     print("tiempo reproducido:", String(format: "%.1f s", motion.player.currentTime().seconds))
     print("tamaño del video:", motion.player.currentItem?.presentationSize ?? .zero)
+    print("franjas desenfocadas recibidas:", bands)
+    if let lastBand, let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: out + ".franja.png") as CFURL, "public.png" as CFString, 1, nil) {
+        CGImageDestinationAddImage(dest, lastBand, nil)
+        CGImageDestinationFinalize(dest)
+    }
     let t = output.itemTime(forHostTime: CACurrentMediaTime())
     if let buf = output.copyPixelBuffer(forItemTime: t, itemTimeForDisplay: nil) {
         let ci = CIImage(cvPixelBuffer: buf)

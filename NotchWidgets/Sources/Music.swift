@@ -18,6 +18,10 @@ final class MusicModel: ObservableObject {
     @Published private(set) var artworkBlur: NSImage?
     /// Cambia con cada portada nueva (para el fundido entre portadas).
     @Published private(set) var artworkID = 0
+    /// Canción (título|artista|álbum) a la que corresponde `artwork`. Si coincide con la actual y
+    /// `artwork` es nil, es que esa canción de verdad no tiene portada.
+    @Published private(set) var artworkTrack = ""
+    var trackKey: String { "\(title)|\(artist)|\(album)" }
     @Published var duration: Double = 0
     @Published var needsPermission = false
 
@@ -92,7 +96,7 @@ final class MusicModel: ObservableObject {
         isPlaying = false; duration = 0
         basePosition = 0; artworkKey = ""
         artRetry?.cancel(); artGuard?.cancel()
-        setArtwork(nil, blur: nil, hash: "", album: "")
+        setArtwork(nil, blur: nil, hash: "", album: "", track: "")
     }
 
     // MARK: - AppleScript
@@ -141,7 +145,7 @@ final class MusicModel: ObservableObject {
     /// la portada vieja puesta, y si Música no la tiene, se busca en el catálogo de Apple.
     private func loadArtworkIfNeeded() {
         guard !title.isEmpty else { return }
-        let key = "\(title)|\(artist)|\(album)"
+        let key = trackKey
         guard key != artworkKey else { return }
         artworkKey = key
         artRetry?.cancel(); artGuard?.cancel()
@@ -175,7 +179,7 @@ final class MusicModel: ObservableObject {
                     guard let self, self.artworkKey == key else { return }
                     let stale = prepared.map { $0.hash == self.shownArtHash && album != self.shownArtAlbum } ?? true
                     if let prepared, !stale {
-                        self.setArtwork(prepared.image, blur: prepared.blur, hash: prepared.hash, album: album)
+                        self.setArtwork(prepared.image, blur: prepared.blur, hash: prepared.hash, album: album, track: key)
                         return
                     }
                     if attempt < Self.retryDelays.count {
@@ -186,7 +190,7 @@ final class MusicModel: ObservableObject {
                         DispatchQueue.main.asyncAfter(deadline: .now() + Self.retryDelays[attempt], execute: w)
                     } else if let prepared {
                         // Siempre la misma imagen: será que de verdad comparten portada.
-                        self.setArtwork(prepared.image, blur: prepared.blur, hash: prepared.hash, album: album)
+                        self.setArtwork(prepared.image, blur: prepared.blur, hash: prepared.hash, album: album, track: key)
                     } else {
                         self.loadCatalogArtwork(key: key, album: album)
                     }
@@ -204,18 +208,26 @@ final class MusicModel: ObservableObject {
                   let small = item.artworkUrl100,
                   let url = URL(string: small.replacingOccurrences(of: "100x100bb", with: "600x600bb")),
                   let (data, _) = try? await URLSession.shared.data(from: url),
-                  let prepared = Self.prepareArtwork(data) else { return }
+                  let prepared = Self.prepareArtwork(data) else {
+                // No hay portada en ningún lado: se dice que es definitivo (sin portada).
+                await MainActor.run { [weak self] in
+                    guard let self, self.artworkKey == key else { return }
+                    self.setArtwork(nil, blur: nil, hash: "", album: album, track: key)
+                }
+                return
+            }
             let p = prepared
             await MainActor.run { [weak self] in
                 guard let self, self.artworkKey == key else { return }
-                self.setArtwork(p.image, blur: p.blur, hash: p.hash, album: album)
+                self.setArtwork(p.image, blur: p.blur, hash: p.hash, album: album, track: key)
             }
         }
     }
 
-    private func setArtwork(_ image: NSImage?, blur: NSImage?, hash: String, album: String) {
+    private func setArtwork(_ image: NSImage?, blur: NSImage?, hash: String, album: String, track: String) {
         artGuard?.cancel()
         shownArtHash = hash; shownArtAlbum = album
+        if artworkTrack != track { artworkTrack = track }
         guard image !== artwork else { return }
         artwork = image
         artworkBlur = blur
@@ -269,7 +281,7 @@ final class MusicModel: ObservableObject {
     /// Solo para el modo de prueba (--snapshot).
     func setPreviewArtwork(_ image: NSImage) {
         guard let data = image.tiffRepresentation, let p = Self.prepareArtwork(data) else { return }
-        setArtwork(p.image, blur: p.blur, hash: p.hash, album: "")
+        setArtwork(p.image, blur: p.blur, hash: p.hash, album: "", track: trackKey)
     }
 
     /// Solo para el modo de prueba (--snapshot).

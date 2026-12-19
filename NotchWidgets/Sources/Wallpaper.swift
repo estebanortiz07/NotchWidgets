@@ -34,11 +34,13 @@ enum WallpaperSwap {
         nonisolated(unsafe) let img = image
         queue.async {
             // Nombre nuevo cada vez: macOS guarda en caché el fondo por URL.
-            let url = folder.appendingPathComponent("cover-\(UUID().uuidString).png")
-            guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            // JPEG de alta calidad: se codifica varias veces más rápido que PNG, así el fondo
+            // cambia casi a la vez que las ventanas al pasar de canción.
+            let url = folder.appendingPathComponent("cover-\(UUID().uuidString).jpg")
+            guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
                 completion(nil); return
             }
-            CGImageDestinationAddImage(dest, img, nil)
+            CGImageDestinationAddImage(dest, img, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
             completion(CGImageDestinationFinalize(dest) ? url : nil)
         }
     }

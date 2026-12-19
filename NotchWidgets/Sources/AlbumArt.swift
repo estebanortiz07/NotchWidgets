@@ -26,19 +26,28 @@ final class AlbumArtModel: ObservableObject {
         var motionStill: CGImage?
     }
 
+    /// Para qué álbum son los valores publicados ("" mientras se busca el nuevo).
+    @Published private(set) var resultKey = ""
+
+    /// La clave es el álbum, no la canción: al pasar a otra canción del mismo álbum no se vuelve
+    /// a buscar nada ni se cambia el video (sigue en bucle sin cortes).
+    static func key(artist: String, album: String, title: String) -> String {
+        album.isEmpty ? "\(artist)||\(title)" : "\(artist)|\(album)"
+    }
+
     func load(artist: String, album: String, title: String) {
-        let key = "\(artist)|\(album)|\(title)"
+        let key = Self.key(artist: artist, album: album, title: title)
         guard !title.isEmpty, key != currentKey else { return }
         currentKey = key
         task?.cancel()
-        if let hit = cache[key] { apply(hit); return }
-        apply(Result())
+        if let hit = cache[key] { apply(hit, key: key); return }
+        apply(Result(), key: "")
 
         task = Task { [weak self] in
             let result = await Self.fetch(artist: artist, album: album, title: title)
             guard let self, !Task.isCancelled, self.currentKey == key else { return }
             self.cache[key] = result
-            self.apply(result)
+            self.apply(result, key: key)
         }
     }
 
@@ -47,10 +56,11 @@ final class AlbumArtModel: ObservableObject {
 
     func clear() {
         currentKey = ""; task?.cancel()
-        apply(Result())
+        apply(Result(), key: "")
     }
 
-    private func apply(_ r: Result) {
+    private func apply(_ r: Result, key: String) {
+        if resultKey != key { resultKey = key }
         if hiRes !== r.hiRes { hiRes = r.hiRes }
         if motion != r.motion { motion = r.motion }
         if motionStill !== r.motionStill { motionStill = r.motionStill }
@@ -242,6 +252,16 @@ final class MotionPlayer: ObservableObject {
     private var looper: AVPlayerLooper?
     private var statusObservation: NSKeyValueObservation?
     private var wantsPlay = false
+    /// Cambio de video pendiente (primero se desvanece el que se ve).
+    private var swapWork: DispatchWorkItem?
+
+    /// Franja desenfocada sacada de los cuadros del video (ver Backdrop.blurBand).
+    var onBand: ((CGImage?) -> Void)?
+    var screenSize: CGSize = .zero
+    private var outputs: [ObjectIdentifier: AVPlayerItemVideoOutput] = [:]
+    private var bandTimer: Timer?
+    private var bandBusy = false
+    private nonisolated static let bandQueue = DispatchQueue(label: "notchwidgets.band", qos: .userInteractive)
 
     init() {
         player.isMuted = true
@@ -249,19 +269,39 @@ final class MotionPlayer: ObservableObject {
         player.automaticallyWaitsToMinimizeStalling = true
     }
 
+    /// Cambia de video. Si ya se ve uno, primero se desvanece (0,45 s) y luego se cambia:
+    /// así nunca se corta de golpe a negro.
     func set(url newURL: URL?) {
         guard newURL != url else { return }
         url = newURL
+        swapWork?.cancel()
+        if isReady {
+            isReady = false
+            let w = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated { self?.load(newURL) }
+            }
+            swapWork = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.47, execute: w)
+        } else {
+            load(newURL)
+        }
+    }
+
+    private func load(_ newURL: URL?) {
+        guard newURL == url else { return }
         isReady = false
         statusObservation = nil
         looper?.disableLooping()
         looper = nil
         player.removeAllItems()
+        outputs = [:]
+        updateBandTimer()
         guard let newURL else { return }
 
         let item = AVPlayerItem(url: newURL)
         item.preferredForwardBufferDuration = 4
-        looper = AVPlayerLooper(player: player, templateItem: item)
+        let looper = AVPlayerLooper(player: player, templateItem: item)
+        self.looper = looper
         statusObservation = player.observe(\.currentItem?.status, options: [.initial, .new]) { [weak self] p, _ in
             let ready = p.currentItem?.status == .readyToPlay
             DispatchQueue.main.async {
@@ -269,7 +309,7 @@ final class MotionPlayer: ObservableObject {
                     guard let self, self.url == newURL, ready, !self.isReady else { return }
                     // Un instante extra para que la primera imagen ya esté decodificada.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        if self.url == newURL { self.isReady = true }
+                        if self.url == newURL { self.isReady = true; self.updateBandTimer() }
                     }
                 }
             }
@@ -280,6 +320,56 @@ final class MotionPlayer: ObservableObject {
     func setPlaying(_ on: Bool) {
         wantsPlay = on
         if on { player.play() } else { player.pause() }
+        updateBandTimer()
+    }
+
+    // MARK: Franja desenfocada en vivo
+
+    private func updateBandTimer() {
+        let active = wantsPlay && isReady && onBand != nil && screenSize != .zero
+        if active, bandTimer == nil {
+            let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.pullBand() }
+            }
+            t.tolerance = 0.005
+            RunLoop.main.add(t, forMode: .common)
+            bandTimer = t
+        } else if !active, let t = bandTimer {
+            t.invalidate()
+            bandTimer = nil
+        }
+    }
+
+    /// Toma el cuadro nuevo del video (si lo hay) y calcula su franja desenfocada en otra cola.
+    private func pullBand() {
+        guard !bandBusy, let item = player.currentItem else { return }
+        // Cada copia del bucle (AVPlayerLooper las crea al cargar) necesita su propia salida.
+        guard let out = outputs[ObjectIdentifier(item)] else {
+            let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ])
+            item.add(out)
+            outputs[ObjectIdentifier(item)] = out
+            return
+        }
+        let time = out.itemTime(forHostTime: CACurrentMediaTime())
+        guard out.hasNewPixelBuffer(forItemTime: time),
+              let buffer = out.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
+        bandBusy = true
+        let screen = screenSize
+        nonisolated(unsafe) let pb = buffer
+        Self.bandQueue.async {
+            let band = Backdrop.blurBand(CIImage(cvPixelBuffer: pb), screen: screen)
+            nonisolated(unsafe) let b = band
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self else { return }
+                    self.bandBusy = false
+                    if self.isReady, let b { self.onBand?(b) }
+                }
+            }
+        }
     }
 }
 

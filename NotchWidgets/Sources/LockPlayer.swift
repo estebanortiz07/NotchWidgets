@@ -53,7 +53,10 @@ final class LockScreenController {
 
     /// Portada fija actual (la de la animación, la grande o la de Música) y su fondo de pantalla.
     private var still: CGImage?
+    private var stillBand: CGImage?
     private var wallpaperURL: URL?
+    /// Álbum que se pidió a AlbumArtModel (ver AlbumArtModel.key).
+    private var artKey = ""
     private var renderGeneration = 0
 
     static var isEnabled: Bool {
@@ -83,14 +86,24 @@ final class LockScreenController {
             .sink(receiveValue: later { $0.loadArt(); $0.loadLyricsIfNeeded() }).store(in: &cancellables)
 
         music.$artwork.sink(receiveValue: later { $0.refreshStill() }).store(in: &cancellables)
+        music.$artworkTrack.sink(receiveValue: later { $0.refreshStill() }).store(in: &cancellables)
+        art.$resultKey.sink(receiveValue: later { $0.refreshStill() }).store(in: &cancellables)
         art.$hiRes.sink(receiveValue: later { $0.refreshStill() }).store(in: &cancellables)
         art.$motionStill.sink(receiveValue: later { $0.refreshStill() }).store(in: &cancellables)
         art.$motion.sink(receiveValue: later { c in
             c.motion.set(url: c.isLocked ? c.art.motion : nil)
         }).store(in: &cancellables)
         motion.$isReady.sink(receiveValue: later { c in
-            c.backdrops.forEach { $0.setVideoVisible(c.motion.isReady) }
+            let ready = c.motion.isReady
+            c.backdrops.forEach { $0.setVideoVisible(ready) }
+            if !ready {
+                // Cuando el video ya se desvaneció, la franja vuelve a la de la portada fija.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.47) {
+                    if !c.motion.isReady { c.backdrops.forEach { $0.setVideoBand(nil) } }
+                }
+            }
         }).store(in: &cancellables)
+        motion.onBand = { [weak self] band in self?.backdrops.forEach { $0.setVideoBand(band) } }
 
         ui.$showLyrics.removeDuplicates().sink(receiveValue: later { c in
             c.loadLyricsIfNeeded()
@@ -112,6 +125,8 @@ final class LockScreenController {
             options: [.userInitiated, .latencyCritical], reason: "Reproductor en la pantalla de bloqueo")
         music.refresh()
         loadArt()
+        still = nil          // vuelve a preparar portada, franja y fondo para esta pantalla
+        refreshStill()
         motion.set(url: art.motion)   // se prepara antes de abrir la pantalla completa
         update()
     }
@@ -187,6 +202,8 @@ final class LockScreenController {
         let assets = BackdropAssets.get(size)
         let (mask, shade, dim) = (assets.mask, assets.shade, assets.dim)
         let regions = Backdrop.regions(in: size)
+        motion.screenSize = size
+        if let still, stillBand == nil { stillBand = Backdrop.blurBand(still, screen: size) }
 
         func makeWindow(_ region: CGRect, interactive: Bool) -> (LockScreenWindow, BackdropView) {
             let frame = region.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
@@ -205,7 +222,7 @@ final class LockScreenController {
             w.level = NSWindow.Level(rawValue: Int(Int32.max - 2))
             let backdrop = BackdropView(region: region, screen: size, scale: scale, player: motion.player,
                                         mask: mask, shade: shade, dim: dim)
-            backdrop.setStill(still, background: .black, animated: false)
+            backdrop.setStill(still, band: stillBand, background: .black, animated: false)
             backdrop.setVideoVisible(motion.isReady)
             backdrop.setDimmed(ui.showLyrics)
             return (w, backdrop)
@@ -244,8 +261,9 @@ final class LockScreenController {
 
     private func loadArt() {
         guard isLocked, music.hasTrack else { return }
-        art.load(artist: music.albumArtist.isEmpty ? music.artist : music.albumArtist,
-                 album: music.album, title: music.title)
+        let artist = music.albumArtist.isEmpty ? music.artist : music.albumArtist
+        artKey = AlbumArtModel.key(artist: artist, album: music.album, title: music.title)
+        art.load(artist: artist, album: music.album, title: music.title)
     }
 
     private func loadLyricsIfNeeded() {
@@ -256,32 +274,59 @@ final class LockScreenController {
 
     // MARK: Portada fija y fondo de pantalla
 
-    /// Elige la mejor portada fija disponible. Si cambia, la pone en las ventanas (con fundido)
-    /// y prepara en segundo plano el fondo de pantalla correspondiente.
+    /// Elige la mejor portada fija de la canción actual: la de la animación, la grande o la de
+    /// Música. Mientras no hay ninguna de la canción nueva se queda la anterior (nunca negro).
+    ///
+    /// La imagen nueva, su franja desenfocada y el fondo de pantalla se preparan juntos en segundo
+    /// plano, y las ventanas cambian en el mismo momento en que se pone el fondo: así la zona de la
+    /// contraseña y el resto de la pantalla pasan a la canción nueva a la vez.
     private func refreshStill() {
-        let source: CGImage? = art.motionStill
-            ?? art.hiRes?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-            ?? music.artwork?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        guard source !== still else { return }
+        var source: CGImage?
+        var known = false
+        if !artKey.isEmpty, art.resultKey == artKey,
+           let best = art.motionStill ?? art.hiRes?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            source = best; known = true
+        }
+        if !known, music.hasTrack, music.artworkTrack == music.trackKey {
+            source = music.artwork?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            known = true
+        }
+        guard known, source !== still else { return }
         still = source
-        backdrops.forEach { $0.setStill(source, background: .black, animated: ui.isFull) }
 
         renderGeneration += 1
         let generation = renderGeneration
-        guard let screen, let source else { wallpaperURL = nil; return }
+        guard let source else {
+            stillBand = nil
+            backdrops.forEach { $0.setStill(nil, band: nil, background: .black, animated: ui.isFull) }
+            wallpaperURL = nil
+            return
+        }
+        // Desbloqueado no hace falta preparar nada (se prepara al bloquear).
+        guard isLocked, let screen = screen ?? Self.targetScreen() else { stillBand = nil; wallpaperURL = nil; return }
+        self.screen = screen
         let size = screen.frame.size, scale = screen.backingScaleFactor
+        let wantsWallpaper = WallpaperSwap.isEnabled
         nonisolated(unsafe) let img = source
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let composite = Backdrop.composite(still: img, background: .black, screen: size, scale: scale) else { return }
-            WallpaperSwap.prepare(composite) { url in
+            let band = Backdrop.blurBand(img, screen: size)
+            nonisolated(unsafe) let b = band
+            let commit: @Sendable (URL?) -> Void = { url in
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated { [weak self] in
-                        guard let self, let url, generation == self.renderGeneration else { return }
+                        guard let self, generation == self.renderGeneration else { return }
+                        self.stillBand = b
+                        self.backdrops.forEach { $0.setStill(img, band: b, background: .black, animated: self.ui.isFull) }
                         self.wallpaperURL = url
                         if self.ui.isFull, self.isLocked { self.applyWallpaper() }
                     }
                 }
             }
+            guard wantsWallpaper,
+                  let composite = Backdrop.composite(still: img, band: band, background: .black, screen: size, scale: scale) else {
+                commit(nil); return
+            }
+            WallpaperSwap.prepare(composite, completion: commit)
         }
     }
 

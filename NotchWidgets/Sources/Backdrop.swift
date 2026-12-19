@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import AVFoundation
 import QuartzCore
 
@@ -18,10 +19,27 @@ import QuartzCore
 /// (`composite`). Las ventanas se desvanecen al acercarse al hueco, así que el video se mueve
 /// en toda la pantalla y solo se queda quieto justo detrás de la contraseña.
 enum Backdrop {
-    /// Zona que se deja libre para la foto, el nombre y la contraseña.
-    static let holeSize = CGSize(width: 460, height: 230)
+    /// Zona que se deja libre para la foto, el nombre y la contraseña. Medida sobre una captura
+    /// real de la pantalla de bloqueo: la foto llega a ~195 pt desde abajo y el campo con el botón
+    /// "?" va de −80 a +113 pt del centro. Se deja margen para "Desbloqueando con Apple Watch",
+    /// "Touch ID o contraseña" y los avisos de contraseña incorrecta.
+    ///
+    /// macOS dibuja el fondo y la contraseña en una misma ventana: lo que se ponga debajo queda
+    /// oculto y lo que se ponga encima tapa la contraseña (comprobado con una prueba en la pantalla
+    /// bloqueada). Por eso este hueco no puede llevar video; se hace lo más pequeño posible.
+    static let holeSize = CGSize(width: 300, height: 215)
     /// Distancia en la que el video se funde con el fondo de pantalla alrededor del hueco.
-    static let feather: CGFloat = 90
+    static let feather: CGFloat = 45
+
+    /// Franja inferior desenfocada (como en iOS): el video se ve en movimiento pero suave,
+    /// así la zona fija del hueco no se distingue del resto.
+    static let bandHeight: CGFloat = 360
+    /// Hasta aquí (desde abajo) el desenfoque es completo; luego se desvanece hasta `bandHeight`.
+    static let bandSolid: CGFloat = 255
+    /// La franja se calcula a 1/4 de resolución (es un desenfoque: no se nota).
+    static let bandScale: CGFloat = 0.25
+    /// Desenfoque, en píxeles de la franja reducida (≈ 7 × 4 = 28 pt).
+    static let bandSigma: Double = 7
 
     /// Hueco en coordenadas de la pantalla (origen abajo a la izquierda).
     static func holeRect(in screen: CGSize) -> CGRect {
@@ -42,9 +60,9 @@ enum Backdrop {
 
     // MARK: Imágenes
 
-    /// Portada a toda pantalla + sombras. Es a la vez el fondo de pantalla y la capa fija de
-    /// las ventanas: así ambas son idénticas píxel a píxel.
-    nonisolated static func composite(still: CGImage?, background: CGColor, screen: CGSize, scale: CGFloat) -> CGImage? {
+    /// Portada a toda pantalla + franja desenfocada + sombras. Es el fondo de pantalla (lo que se
+    /// ve en el hueco); las ventanas dibujan lo mismo con capas, así que coinciden.
+    nonisolated static func composite(still: CGImage?, band: CGImage?, background: CGColor, screen: CGSize, scale: CGFloat) -> CGImage? {
         let w = Int(screen.width * scale), h = Int(screen.height * scale)
         guard let ctx = context(w, h) else { return nil }
         let bounds = CGRect(x: 0, y: 0, width: w, height: h)
@@ -54,8 +72,61 @@ enum Backdrop {
             ctx.interpolationQuality = .high
             ctx.draw(still, in: aspectFill(CGSize(width: still.width, height: still.height), in: bounds))
         }
+        if let band, let mask = bandMask() {
+            let r = CGRect(x: 0, y: 0, width: CGFloat(w), height: bandHeight * scale)
+            ctx.saveGState()
+            ctx.clip(to: r, mask: mask)
+            ctx.interpolationQuality = .medium
+            ctx.draw(band, in: r)
+            ctx.restoreGState()
+        }
         drawShade(in: ctx, bounds: bounds)
         return ctx.makeImage()
+    }
+
+    // MARK: Franja desenfocada
+
+    /// Contexto de Core Image (GPU) compartido para los desenfoques.
+    nonisolated(unsafe) static let ciContext = CIContext(options: [.cacheIntermediates: false, .name: "notchwidgets.band"])
+
+    /// Franja inferior desenfocada de una imagen (la portada fija o un cuadro del video), con el
+    /// mismo encuadre "aspect fill" que se usa en pantalla. Mide `screen.width × bandHeight`
+    /// puntos, a `bandScale` de resolución.
+    nonisolated static func blurBand(_ image: CIImage, screen: CGSize) -> CGImage? {
+        let size = image.extent.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let target = CGSize(width: (screen.width * bandScale).rounded(), height: (screen.height * bandScale).rounded())
+        let s = max(target.width / size.width, target.height / size.height)
+        let scaled = image
+            .transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+            .applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: s, kCIInputAspectRatioKey: 1])
+        let placed = scaled.transformed(by: CGAffineTransform(
+            translationX: (target.width - size.width * s) / 2, y: (target.height - size.height * s) / 2))
+        let band = CGRect(x: 0, y: 0, width: target.width, height: (bandHeight * bandScale).rounded())
+        let blurred = placed.clampedToExtent().applyingGaussianBlur(sigma: bandSigma).cropped(to: band)
+        return ciContext.createCGImage(blurred, from: band, format: .RGBA8,
+                                       colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+    }
+
+    nonisolated static func blurBand(_ image: CGImage, screen: CGSize) -> CGImage? {
+        blurBand(CIImage(cgImage: image), screen: screen)
+    }
+
+    /// Opacidad de la franja: completa abajo, se desvanece entre `bandSolid` y `bandHeight`.
+    nonisolated static func bandMask() -> CGImage? {
+        let h = Int(bandHeight)
+        var pixels = [UInt8](repeating: 0, count: h * 4)
+        for row in 0..<h {
+            let y = bandHeight - (CGFloat(row) + 0.5)          // fila 0 = arriba de la franja
+            let t = min(max((bandHeight - y) / (bandHeight - bandSolid), 0), 1)
+            let v = UInt8((t * t * (3 - 2 * t) * 255).rounded())
+            for c in 0..<4 { pixels[row * 4 + c] = v }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+        return CGImage(width: 1, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 4,
+                       space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 
     /// Solo las sombras (van encima del video).
@@ -91,7 +162,7 @@ enum Backdrop {
         let k: CGFloat = 4
         let w = Int(screen.width / k), h = Int(screen.height / k)
         let hole = holeRect(in: screen)
-        let radius: CGFloat = 70
+        let radius: CGFloat = 36
         var pixels = [UInt8](repeating: 0, count: w * h * 4)
         for y in 0..<h {
             // Fila 0 de la imagen = arriba de la pantalla.
@@ -160,9 +231,14 @@ final class BackdropView: NSView {
     private let content = CALayer()
     private let stillLayer = CALayer()
     private let videoLayer: AVPlayerLayer
+    private let blurLayer = CALayer()
+    private let blurMask = CALayer()
     private let shadeLayer = CALayer()
     private let dimLayer = CALayer()
     private let maskLayer = CALayer()
+    /// La franja de la portada fija; mientras se ve el video, la franja sale de sus cuadros.
+    private var stillBand: CGImage?
+    private var showingVideoBand = false
 
     init(region: CGRect, screen: CGSize, scale: CGFloat, player: AVPlayer,
          mask: CGImage?, shade: CGImage?, dim: CGImage?) {
@@ -190,6 +266,14 @@ final class BackdropView: NSView {
         videoLayer.frame = content.bounds
         videoLayer.videoGravity = .resizeAspectFill
         videoLayer.opacity = 0
+        blurLayer.frame = CGRect(x: 0, y: 0, width: screen.width, height: Backdrop.bandHeight)
+        blurLayer.contentsGravity = .resize
+        blurLayer.minificationFilter = .linear
+        blurLayer.magnificationFilter = .linear
+        blurMask.frame = blurLayer.bounds
+        blurMask.contentsGravity = .resize
+        blurMask.contents = Backdrop.bandMask()
+        blurLayer.mask = blurMask
         shadeLayer.contents = shade
         dimLayer.contents = dim
         dimLayer.opacity = 0
@@ -197,6 +281,7 @@ final class BackdropView: NSView {
 
         content.addSublayer(stillLayer)
         content.addSublayer(videoLayer)
+        content.addSublayer(blurLayer)
         content.addSublayer(shadeLayer)
         content.addSublayer(dimLayer)
         content.mask = maskLayer
@@ -205,23 +290,42 @@ final class BackdropView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Portada fija (debajo del video). Las sombras van siempre encima de ambas.
-    func setStill(_ image: CGImage?, background: CGColor, animated: Bool) {
+    /// Portada fija (debajo del video) y su franja desenfocada. Las sombras van siempre encima.
+    func setStill(_ image: CGImage?, band: CGImage?, background: CGColor, animated: Bool) {
+        stillBand = band
         if animated {
-            let t = CATransition()
-            t.type = .fade
-            t.duration = 0.6
-            stillLayer.add(t, forKey: "contents")
+            for l in [stillLayer] + (showingVideoBand ? [] : [blurLayer]) {
+                let t = CATransition()
+                t.type = .fade
+                t.duration = 0.55
+                t.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                l.add(t, forKey: "contents")
+            }
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         stillLayer.contents = image
+        if !showingVideoBand { blurLayer.contents = band }
         content.backgroundColor = background
         CATransaction.commit()
     }
 
+    /// Un cuadro nuevo de la franja desenfocada del video (unas 30 veces por segundo).
+    func setVideoBand(_ band: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let band {
+            showingVideoBand = true
+            blurLayer.contents = band
+        } else if showingVideoBand {
+            showingVideoBand = false
+            blurLayer.contents = stillBand
+        }
+        CATransaction.commit()
+    }
+
     func setVideoVisible(_ on: Bool) {
-        fade(videoLayer, to: on ? 1 : 0, duration: 0.7)
+        fade(videoLayer, to: on ? 1 : 0, duration: on ? 0.7 : 0.45)
     }
 
     func setDimmed(_ on: Bool) { fade(dimLayer, to: on ? 1 : 0, duration: 0.45) }
