@@ -55,7 +55,7 @@ El segundo comando registra la app para que se abra sola al iniciar sesión. Tam
 
 ## Permiso de Música
 
-La información de la canción llega por una notificación pública de la app Música. La portada, la posición y los controles usan AppleScript, así que la primera vez macOS pregunta si NotchWidgets puede controlar Música: responde **Aceptar**. Si lo rechazaste, actívalo en Configuración del Sistema › Privacidad y seguridad › Automatización.
+La información de la canción llega por una notificación pública de la app Música. La posición se lee con AppleScript, y la portada y los controles van con Apple Events directos (más rápidos, por su propia cola: los botones responden al instante aunque Música tarde en entregar una portada). Por eso la primera vez macOS pregunta si NotchWidgets puede controlar Música: responde **Aceptar**. Si lo rechazaste, actívalo en Configuración del Sistema › Privacidad y seguridad › Automatización.
 
 NotchWidgets nunca abre Música por su cuenta: si está cerrada, la tarjeta muestra un botón **Abrir Música**.
 
@@ -63,7 +63,7 @@ NotchWidgets nunca abre Música por su cuenta: si está cerrada, la tarjeta mues
 
 ## Pantalla de bloqueo
 
-macOS no ofrece una forma pública de dibujar sobre la pantalla de bloqueo. NotchWidgets usa el framework privado SkyLight (la misma técnica que [SkyLightWindow](https://github.com/Lakr233/SkyLightWindow)): crea un espacio de nivel 400, el que usa el Centro de notificaciones sobre la pantalla bloqueada, y coloca ahí la ventana del reproductor. Detecta el bloqueo con las notificaciones `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`.
+macOS no ofrece una forma pública de dibujar sobre la pantalla de bloqueo. NotchWidgets usa el framework privado SkyLight (la misma técnica que [SkyLightWindow](https://github.com/Lakr233/SkyLightWindow)): crea un espacio de nivel 400, el que usa el Centro de notificaciones sobre la pantalla bloqueada, y coloca ahí la ventana del reproductor. Detecta el bloqueo con las notificaciones `com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`, con entrega inmediata (por defecto macOS se las retrasa a las apps en segundo plano). Como el aviso de desbloqueo aún puede llegar un instante tarde, mientras está bloqueado también consulta el estado de la sesión (`CGSessionCopyCurrentDictionary`) 12 veces por segundo y quita el reproductor, sin animación, en cuanto macOS deja de estar bloqueado.
 
 Como es una API privada, una actualización de macOS puede romperla; en ese caso el reproductor simplemente no aparece y el resto de la app sigue funcionando.
 
@@ -74,6 +74,7 @@ En pantalla completa, la ventana deja libre la franja inferior (230 pt), donde m
 - **Toda la pantalla se mueve.** El fondo lo dibujan tres ventanas con Core Animation: una arriba (con los controles) y dos abajo, a los lados de la foto de usuario y la contraseña. Las tres muestran el mismo video, del mismo reproductor, así que van perfectamente sincronizadas. Solo queda libre un recuadro detrás de la foto y la contraseña (las ventanas no pueden taparlas sin ocultarlas), y el video se difumina al llegar a él.
 - **Detrás de la contraseña.** macOS dibuja la foto y la contraseña sobre el fondo de pantalla, así que, mientras el reproductor está a pantalla completa, la app pone de fondo la misma portada fija con las mismas sombras (dibujada píxel a píxel igual que las ventanas, sin costuras). Al volver al reproductor pequeño, al desbloquear o al cerrar la app, devuelve el fondo original. Lo guarda antes de cambiarlo, así que si la app se cerrara de golpe, lo restaura la próxima vez que se abra. Se puede desactivar en el menú.
 - **Transiciones fluidas.** El fondo de pantalla se prepara en segundo plano en cuanto se conoce la portada, y abrir o cerrar la letra no lo cambia: solo oscurece el video con un degradado. Las consultas a Música (AppleScript) también van en segundo plano, para no frenar las animaciones.
+- **Portada correcta al cambiar de canción.** Música a veces entrega todavía la portada de la canción anterior (sobre todo con canciones de Apple Music que se están descargando). La app compara la imagen con la anterior: si es la misma pero el álbum cambió, la vuelve a pedir unas veces, nunca deja la vieja puesta más de medio segundo y, si Música no la tiene, usa la del catálogo de Apple. Las portadas se decodifican y se reducen en segundo plano, con un fundido suave entre una y otra.
 - **Portada en alta resolución.** La de la app Música suele ser pequeña; la app busca el álbum en la API pública de búsqueda de iTunes y descarga la portada a 2000×2000. Solo acepta un álbum con el mismo nombre y del mismo artista (busca por nombre, luego entre todos los álbumes del artista y por último por la canción); si no lo encuentra con certeza, usa la portada de Música en vez de arriesgarse a mostrar la de otro álbum.
 - **Portadas animadas.** La página pública del álbum en music.apple.com incluye los videos de la portada animada (`motionDetailSquare` / `motionDetailTall`, en HLS) y un cuadro fijo de cada uno. Si el álbum tiene, el video se reproduce sin sonido y en bucle a toda pantalla, y el cuadro fijo (con el mismo encuadre) es el que va detrás de la contraseña. No es una API oficial: si Apple cambia su página, se muestra la portada fija.
 
@@ -96,6 +97,7 @@ NotchWidgets/
 │   ├── Backdrop.swift  # fondo a pantalla completa con Core Animation (tres ventanas y el hueco)
 │   ├── Wallpaper.swift # pone y restaura el fondo de pantalla
 │   ├── Music.swift     # integración con Apple Music
+│   ├── MusicEvents.swift # órdenes directas a Música con Apple Events
 │   └── Views.swift     # forma del notch y widgets (SwiftUI)
 ├── vista-previa.png
 ├── vista-enero.png
