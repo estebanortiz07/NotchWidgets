@@ -7,10 +7,19 @@ import IOKit.pwr_mgt
 
 @MainActor
 final class LockUIState: ObservableObject {
-    @Published var isFull = false       // reproductor a pantalla completa
-    @Published var showLyrics = false   // letra junto a la portada (solo en pantalla completa)
+    /// Lo que eligió el usuario la última vez (pantalla completa o pequeño). Sin elegir: completa.
+    static let prefersFullKey = "lockPlayerFullScreen"
+    static var prefersFull: Bool { UserDefaults.standard.object(forKey: prefersFullKey) as? Bool ?? true }
 
-    func collapse() { showLyrics = false; isFull = false }
+    @Published var isFull = LockUIState.prefersFull   // reproductor a pantalla completa
+    @Published var showLyrics = false                  // letra junto a la portada (solo en pantalla completa)
+
+    /// El usuario minimiza: se recuerda para la próxima vez que se bloquee.
+    func collapse() { showLyrics = false; isFull = false; UserDefaults.standard.set(false, forKey: Self.prefersFullKey) }
+    /// El usuario agranda: se recuerda.
+    func expand() { isFull = true; UserDefaults.standard.set(true, forKey: Self.prefersFullKey) }
+    /// Al quitar el reproductor (desbloqueo): sin letra y como lo dejó el usuario.
+    func reset() { showLyrics = false; isFull = Self.prefersFull }
 }
 
 enum LockLayout {
@@ -69,6 +78,14 @@ final class LockScreenController {
         // Entrega inmediata (si no, macOS retrasa el aviso de desbloqueo a esta app en segundo plano).
         observers.append(ImmediateObserver("com.apple.screenIsLocked") { [weak self] _ in self?.locked() })
         observers.append(ImmediateObserver("com.apple.screenIsUnlocked") { [weak self] _ in self?.unlocked() })
+        // Si la app se abre con el Mac ya bloqueado (p. ej. al actualizarla), no llega el aviso:
+        // se mira el estado de la sesión al arrancar.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                let dict = CGSessionCopyCurrentDictionary() as? [String: Any]
+                if (dict?["CGSSessionScreenIsLocked"] as? Bool) == true { self?.locked() }
+            }
+        }
         // Las imágenes del fondo se preparan una sola vez, en segundo plano, para que al
         // bloquear el reproductor aparezca sin esperar.
         if let screen = Self.targetScreen() { BackdropAssets.prewarm(screen.frame.size) }
@@ -182,7 +199,7 @@ final class LockScreenController {
                 MainActor.assumeIsolated {
                     for w in closing { w.contentView = nil; w.close() }
                     guard let self else { return }
-                    self.ui.collapse()
+                    self.ui.reset()
                     WallpaperSwap.restoreIfNeeded(keeping: [self.wallpaperURL].compactMap { $0 })
                 }
             }
@@ -251,6 +268,9 @@ final class LockScreenController {
 
         windows = [main, left, right]
         backdrops = [mainBackdrop, leftBackdrop, rightBackdrop]
+        // Pantalla completa es la vista por defecto (o la pequeña, si el usuario la dejó así):
+        // el fondo, el video y el fondo de pantalla se ponen ya, sin esperar a un cambio.
+        fullScreenChanged()
         for w in windows {
             w.setFrame(w.frame, display: true)
             SkyLightSpace.shared.adopt(w)
@@ -394,10 +414,8 @@ struct LockRootView: View {
         GeometryReader { geo in
             ZStack(alignment: .top) {
                 if ui.isFull {
-                    // El fondo lo dibujan las capas de debajo; tocarlo vuelve al reproductor pequeño.
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture { ui.collapse() }
+                    // El fondo lo dibujan las capas de debajo. Solo el botón de minimizar lleva al
+                    // reproductor pequeño (un toque suelto en el fondo no cambia la preferencia).
                     FullPlayerView(music: music, lyrics: lyrics, art: art, ui: ui, motion: motion, size: geo.size)
                         .transition(.opacity.combined(with: .scale(scale: 0.97)))
                 } else {
@@ -473,7 +491,7 @@ struct LockMusicView: View {
         ZStack {
             backdrop
             HStack(spacing: 22) {
-                Button { ui.isFull = true } label: {
+                Button { ui.expand() } label: {
                     ArtworkView(music: music)
                         .frame(width: 170, height: 170)
                         .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
@@ -548,7 +566,11 @@ struct FullPlayerView: View {
     private let panelHeight: CGFloat = 170
 
     private var available: CGFloat { max(160, size.height - headerHeight - panelHeight - 40) }
-    private var lyricsArt: CGFloat { min(available, 330) }
+    /// La portada: la misma vista sola (centrada sobre los controles) y con la letra (a la izquierda),
+    /// así al abrir o cerrar la letra se desliza en vez de cambiar de golpe.
+    private var cover: CGFloat { min(available, 340) }
+    /// Sin letra, el panel es un poco más ancho que la portada (como en el iPad).
+    private var panelWidth: CGFloat { ui.showLyrics ? 600 : min(600, max(470, cover * 1.32)) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -556,30 +578,25 @@ struct FullPlayerView: View {
                 .frame(height: headerHeight)
                 .allowsHitTesting(false)
 
-            ZStack {
-                if ui.showLyrics {
-                    HStack(alignment: .center, spacing: 56) {
-                        Button { ui.showLyrics = false } label: {
-                            SmallCover(music: music, art: art, motion: motion)
-                                .frame(width: lyricsArt, height: lyricsArt)
-                                .shadow(color: .black.opacity(0.45), radius: 26, y: 12)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Ocultar la letra")
+            HStack(alignment: .center, spacing: ui.showLyrics ? 56 : 0) {
+                Button { ui.showLyrics.toggle() } label: {
+                    SmallCover(music: music, art: art, motion: motion)
+                        .frame(width: cover, height: cover)
+                        .shadow(color: .black.opacity(0.45), radius: 26, y: 12)
+                }
+                .buttonStyle(.plain)
+                .help(ui.showLyrics ? "Ocultar la letra" : "Mostrar la letra")
 
-                        LyricsColumn(music: music, lyrics: lyrics)
-                            .frame(width: min(560, size.width * 0.42), height: available)
-                    }
-                    .transition(.opacity)
-                } else {
-                    // La portada es el fondo: deja el centro libre (tocarlo vuelve al reproductor pequeño).
-                    Color.clear.allowsHitTesting(false)
+                if ui.showLyrics {
+                    LyricsColumn(music: music, lyrics: lyrics)
+                        .frame(width: min(560, size.width * 0.42), height: available)
+                        .transition(.opacity.combined(with: .offset(x: 40)))
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             ControlsPanel(music: music, ui: ui)
-                .frame(width: 600)
+                .frame(width: panelWidth)
                 .padding(.bottom, 14)
         }
         .frame(width: size.width, height: size.height)

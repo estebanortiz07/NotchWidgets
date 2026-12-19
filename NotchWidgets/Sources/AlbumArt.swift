@@ -296,6 +296,20 @@ final class MotionPlayer: ObservableObject {
     var onBand: ((CGImage?) -> Void)?
     var screenSize: CGSize = .zero
     private var outputs: [ObjectIdentifier: AVPlayerItemVideoOutput] = [:]
+    /// Vistas que muestran los cuadros del video en una capa normal (la portada pequeña). Una
+    /// AVPlayerLayer se dibuja aparte y macOS no le recorta las esquinas; una capa con el cuadro
+    /// como contenido sí se recorta, y el cuadro se comparte sin copiarlo (IOSurface).
+    private var frameSinks: [ObjectIdentifier: (CVPixelBuffer) -> Void] = [:]
+
+    func addFrameSink(_ owner: AnyObject, _ sink: @escaping (CVPixelBuffer) -> Void) {
+        frameSinks[ObjectIdentifier(owner)] = sink
+        updateBandTimer()
+    }
+
+    func removeFrameSink(_ owner: AnyObject) {
+        frameSinks[ObjectIdentifier(owner)] = nil
+        updateBandTimer()
+    }
     private var bandTimer: Timer?
     private var bandBusy = false
     private nonisolated static let bandQueue = DispatchQueue(label: "notchwidgets.band", qos: .userInteractive)
@@ -363,7 +377,7 @@ final class MotionPlayer: ObservableObject {
     // MARK: Franja desenfocada en vivo
 
     private func updateBandTimer() {
-        let active = wantsPlay && isReady && onBand != nil && screenSize != .zero
+        let active = wantsPlay && isReady && ((onBand != nil && screenSize != .zero) || !frameSinks.isEmpty)
         if active, bandTimer == nil {
             let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.pullBand() }
@@ -379,12 +393,13 @@ final class MotionPlayer: ObservableObject {
 
     /// Toma el cuadro nuevo del video (si lo hay) y calcula su franja desenfocada en otra cola.
     private func pullBand() {
-        guard !bandBusy, let item = player.currentItem else { return }
+        guard let item = player.currentItem else { return }
         // Cada copia del bucle (AVPlayerLooper las crea al cargar) necesita su propia salida.
         guard let out = outputs[ObjectIdentifier(item)] else {
             let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                 kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
             ])
             item.add(out)
             outputs[ObjectIdentifier(item)] = out
@@ -393,6 +408,8 @@ final class MotionPlayer: ObservableObject {
         let time = out.itemTime(forHostTime: CACurrentMediaTime())
         guard out.hasNewPixelBuffer(forItemTime: time),
               let buffer = out.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
+        for sink in frameSinks.values { sink(buffer) }
+        guard !bandBusy, onBand != nil, screenSize != .zero else { return }
         bandBusy = true
         let screen = screenSize
         nonisolated(unsafe) let pb = buffer
@@ -415,21 +432,45 @@ struct MotionArtworkView: NSViewRepresentable {
     @ObservedObject var motion: MotionPlayer
     var cornerRadius: CGFloat = 22
 
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        let layer = AVPlayerLayer(player: motion.player)
-        layer.videoGravity = .resizeAspectFill
-        layer.cornerRadius = cornerRadius
-        layer.cornerCurve = .continuous
-        layer.masksToBounds = true
-        layer.opacity = motion.isReady ? 1 : 0
-        v.layer = layer          // primero la capa y luego wantsLayer: la vista "hospeda" la capa
-        v.wantsLayer = true
+    /// Capa normal con el cuadro actual del video como contenido: se recorta con esquinas
+    /// redondeadas como cualquier otra (una AVPlayerLayer no, en macOS).
+    final class FrameView: NSView {
+        /// Subcapa propia: en la capa principal de la vista, AppKit pisa el redondeo.
+        let content = CALayer()
+
+        init(cornerRadius: CGFloat) {
+            super.init(frame: .zero)
+            wantsLayer = true
+            content.cornerRadius = cornerRadius
+            content.cornerCurve = .continuous
+            content.masksToBounds = true
+            content.contentsGravity = .resizeAspectFill
+            content.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+            layer?.addSublayer(content)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layout() {
+            super.layout()
+            content.frame = bounds
+            content.contentsScale = window?.backingScaleFactor ?? 2
+        }
+
+        func show(_ buffer: CVPixelBuffer) {
+            guard let surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue() else { return }
+            content.contents = surface
+        }
+    }
+
+    func makeNSView(context: Context) -> FrameView {
+        let v = FrameView(cornerRadius: cornerRadius)
+        v.content.opacity = motion.isReady ? 1 : 0
+        motion.addFrameSink(v) { [weak v] buffer in v?.show(buffer) }
         return v
     }
 
-    func updateNSView(_ v: NSView, context: Context) {
-        guard let layer = v.layer as? AVPlayerLayer else { return }
+    func updateNSView(_ v: FrameView, context: Context) {
+        let layer = v.content
         let target: Float = motion.isReady ? 1 : 0
         if layer.opacity != target {
             let anim = CABasicAnimation(keyPath: "opacity")
@@ -437,6 +478,13 @@ struct MotionArtworkView: NSViewRepresentable {
             layer.add(anim, forKey: "fade")
             layer.opacity = target
         }
+    }
+
+    func makeCoordinator() -> MotionPlayer { motion }
+
+    /// La vista se va: deja de recibir cuadros (y, si no queda ninguna, se para el temporizador).
+    static func dismantleNSView(_ v: FrameView, coordinator: MotionPlayer) {
+        coordinator.removeFrameSink(v)
     }
 }
 
