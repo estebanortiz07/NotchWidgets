@@ -167,13 +167,27 @@ final class MusicModel: ObservableObject {
         if let cached = artCache[album] {
             touchCache(album)
             setArtwork(cached, album: album, track: key, source: "caché")
-            prefetchLink(key: key, album: album)
+            return
+        }
+        if let packed = packedArt[album] {
+            // Álbum de hace un rato: su portada está guardada comprimida; abrirla tarda ~10 ms.
+            MusicEvents.artwork.async {
+                let art = Self.prepareArtwork(packed.data, hash: packed.hash)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { [weak self] in
+                        guard let self, self.artworkKey == key else { return }
+                        if let art {
+                            self.remember(art, album: album)
+                            self.setArtwork(art, album: album, track: key, source: "caché comprimida")
+                        }
+                    }
+                }
+            }
             return
         }
         if album == shownArtAlbum, artwork != nil {
             // Otra canción del mismo álbum: misma portada, nada que buscar.
             setArtwork(currentArt, album: album, track: key, source: "mismo álbum")
-            prefetchLink(key: key, album: album)
             return
         }
         if artwork != nil {
@@ -207,7 +221,7 @@ final class MusicModel: ObservableObject {
             let r = MusicEvents.currentArtwork()
             let sameTrack = r.name == title
             // La imagen se prepara aquí, fuera del hilo principal.
-            let art = sameTrack && (r.isLocalFile || catalogTried) ? r.data.flatMap(Self.prepareArtwork) : nil
+            let art = sameTrack && (r.isLocalFile || catalogTried) ? r.data.flatMap { Self.prepareArtwork($0) } : nil
             let seenHash = sameTrack ? (art?.hash ?? r.data.map(Self.sha)) : nil
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
@@ -267,7 +281,6 @@ final class MusicModel: ObservableObject {
                 guard let self else { return }
                 if let item { self.catalogItems[album] = item }
                 guard self.artworkKey == key else { return }
-                self.prefetchLink(key: key, album: album)
                 if self.fileArtShown { return }   // ya está la del archivo
                 if let found {
                     self.remember(found, album: album)
@@ -298,14 +311,15 @@ final class MusicModel: ObservableObject {
     /// Enlace de Apple Music de cada canción (título|artista|álbum).
     private var trackLinks: [String: String] = [:]
 
-    /// Busca con calma el enlace de la canción dentro de su álbum (una consulta por álbum), para
-    /// que al tocar la portada se abra al instante.
-    private func prefetchLink(key: String, album: String) {
-        guard trackLinks[key] == nil, let id = catalogItems[album]?.collectionId else { return }
+    /// Busca el enlace de la canción dentro de su álbum (una consulta por álbum). Se llama al abrir
+    /// el notch: mientras llevas el puntero a la portada ya está listo, y no se gastan consultas
+    /// al catálogo con cada canción que pasa (el catálogo limita las consultas por minuto).
+    func prepareLink() {
+        let key = trackKey, album = albumID
+        guard hasTrack, trackLinks[key] == nil, let id = catalogItems[album]?.collectionId else { return }
         let title = self.title
         Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(800))
-            guard let self, self.artworkKey == key else { return }   // ya cambió de canción
+            guard let self, self.artworkKey == key else { return }
             if let url = await CatalogCache.shared.trackURL(collectionId: id, title: title) {
                 if self.trackLinks.count > 200 { self.trackLinks.removeAll() }
                 self.trackLinks[key] = url
@@ -362,11 +376,33 @@ final class MusicModel: ObservableObject {
         return false
     }
 
+    /// Portadas de álbumes más viejos, comprimidas (JPEG de ~100 KB en vez de ~2 MB abiertas).
+    private var packedArt: [String: (data: Data, hash: String)] = [:]
+    private var packedOrder: [String] = []
+
     private func remember(_ art: PreparedArt, album: String) {
         artCache[album] = art
         if hashAlbum[art.hash] == nil { hashAlbum[art.hash] = album }
         touchCache(album)
-        while artOrder.count > 20 { artCache[artOrder.removeFirst()] = nil }
+        // Abiertas solo las 4 últimas (volver a la anterior es instantáneo); las demás se guardan
+        // comprimidas, hasta 40 álbumes.
+        while artOrder.count > 4 { artCache[artOrder.removeFirst()] = nil }
+        if packedArt[album] == nil, let cg = art.image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            nonisolated(unsafe) let image = cg
+            let hash = art.hash
+            DispatchQueue.global(qos: .utility).async {
+                guard let data = Self.jpeg(image) else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { [weak self] in
+                        guard let self else { return }
+                        self.packedArt[album] = (data, hash)
+                        self.packedOrder.removeAll { $0 == album }
+                        self.packedOrder.append(album)
+                        while self.packedOrder.count > 40 { self.packedArt[self.packedOrder.removeFirst()] = nil }
+                    }
+                }
+            }
+        }
         if hashAlbum.count > 400 { hashAlbum.removeAll(); hashAlbum[art.hash] = album }
     }
 
@@ -405,7 +441,7 @@ final class MusicModel: ObservableObject {
 
     /// Decodifica la portada a un tamaño razonable (≤720 px) y prepara la versión desenfocada.
     /// Así el hilo principal nunca decodifica imágenes grandes mientras anima.
-    nonisolated static func prepareArtwork(_ data: Data) -> PreparedArt? {
+    nonisolated static func prepareArtwork(_ data: Data, hash knownHash: String? = nil) -> PreparedArt? {
         guard !data.isEmpty, let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -414,11 +450,18 @@ final class MusicModel: ObservableObject {
             kCGImageSourceThumbnailMaxPixelSize: 720,
         ]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
-        let hash = sha(data)
+        let hash = knownHash ?? sha(data)
         let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         let blur = blurred(cg)
         return PreparedArt(image: image, blur: blur.map { NSImage(cgImage: $0, size: NSSize(width: 48, height: 48)) },
                            accent: accent(cg), hash: hash)
+    }
+
+    private nonisolated static func jpeg(_ image: CGImage) -> Data? {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, "public.jpeg" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? out as Data : nil
     }
 
     nonisolated static func sha(_ data: Data) -> String {

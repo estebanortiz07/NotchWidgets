@@ -232,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             musicModel.refresh()
+            musicModel.prepareLink()
         }
         if !expanded { model.calendarMonthOffset = 0 } // al cerrar vuelve al mes actual
         model.isExpanded = expanded
@@ -492,7 +493,11 @@ private func motionTest(url: String, out: String) {
     var bands = 0
     var lastBand: CGImage?
     motion.screenSize = CGSize(width: 1470, height: 956)
-    motion.onBand = { b in bands += 1; lastBand = b }
+    motion.onBand = { s in
+        bands += 1
+        let ci = CIImage(ioSurface: s)
+        lastBand = Backdrop.ciContext.createCGImage(ci, from: ci.extent)
+    }
     motion.set(url: u)
     motion.setPlaying(true)
     let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])

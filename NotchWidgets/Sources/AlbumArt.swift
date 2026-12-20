@@ -17,7 +17,11 @@ final class AlbumArtModel: ObservableObject {
     @Published private(set) var motionStill: CGImage?
 
     private var currentKey = ""
+    /// Solo los últimos álbumes (cada uno lleva imágenes de 2000-3000 px ya abiertas, 6-13 MB).
+    /// Antes no tenía límite y crecía con cada álbum que sonaba con el Mac bloqueado.
     private var cache: [String: Result] = [:]
+    private var cacheOrder: [String] = []
+    private static let cacheLimit = 2
     private var task: Task<Void, Never>?
 
     struct Result: @unchecked Sendable {
@@ -46,7 +50,7 @@ final class AlbumArtModel: ObservableObject {
         task = Task { [weak self] in
             let result = await Self.fetch(artist: artist, album: album, title: title)
             guard let self, !Task.isCancelled, self.currentKey == key else { return }
-            self.cache[key] = result
+            self.remember(result, key: key)
             self.apply(result, key: key)
         }
     }
@@ -57,6 +61,36 @@ final class AlbumArtModel: ObservableObject {
     func clear() {
         currentKey = ""; task?.cancel()
         apply(Result(), key: "")
+    }
+
+    /// Al desbloquear: suelta las imágenes grandes. Las descargas quedan en la caché del disco,
+    /// así que al volver a bloquear se abren en milisegundos sin ir a internet.
+    func purge() {
+        clear()
+        cache.removeAll(); cacheOrder.removeAll()
+    }
+
+    private func remember(_ r: Result, key: String) {
+        cache[key] = r
+        cacheOrder.removeAll { $0 == key }
+        cacheOrder.append(key)
+        while cacheOrder.count > Self.cacheLimit { cache[cacheOrder.removeFirst()] = nil }
+    }
+
+    /// Descargas con caché en disco (portadas, página del álbum y cuadro de la animación).
+    nonisolated static let session: URLSession = {
+        let c = URLSessionConfiguration.default
+        c.urlCache = URLCache(memoryCapacity: 2 << 20, diskCapacity: 150 << 20,
+                              directory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+                                .appendingPathComponent("local.notchwidgets/hires"))
+        c.timeoutIntervalForRequest = 12
+        return URLSession(configuration: c)
+    }()
+
+    /// Abre una imagen ya decodificada (fuera del hilo principal), para que mostrarla no frene nada.
+    nonisolated static func decode(_ data: Data) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
     }
 
     private func apply(_ r: Result, key: String) {
@@ -84,23 +118,23 @@ final class AlbumArtModel: ObservableObject {
 
         if let small = item.artworkUrl100,
            let url = URL(string: small.replacingOccurrences(of: "100x100bb", with: "2000x2000bb")),
-           let (data, _) = try? await URLSession.shared.data(from: url) {
-            result.hiRes = NSImage(data: data)
+           let (data, _) = try? await session.data(for: URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)),
+           let cg = decode(data) {
+            result.hiRes = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
 
         if let page = item.collectionViewUrl.flatMap(URL.init(string:)) {
             var req = URLRequest(url: page, timeoutInterval: 12)
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
                          forHTTPHeaderField: "User-Agent")
-            if let (data, _) = try? await URLSession.shared.data(for: req),
+            if let (data, _) = try? await session.data(for: req),
                let html = String(data: data, encoding: .utf8) {
                 // En una pantalla horizontal encaja mejor el video cuadrado que el vertical.
                 if let m = motionInfo(in: html, key: "motionDetailSquare") ?? motionInfo(in: html, key: "motionDetailTall") {
                     result.motion = m.video
                     if let stillURL = m.still,
-                       let (data, _) = try? await URLSession.shared.data(from: stillURL),
-                       let src = CGImageSourceCreateWithData(data as CFData, nil) {
-                        result.motionStill = CGImageSourceCreateImageAtIndex(src, 0, nil)
+                       let (data, _) = try? await session.data(for: URLRequest(url: stillURL, cachePolicy: .returnCacheDataElseLoad)) {
+                        result.motionStill = decode(data)
                     }
                 }
             }
@@ -305,7 +339,9 @@ final class MotionPlayer: ObservableObject {
     private var swapWork: DispatchWorkItem?
 
     /// Franja desenfocada sacada de los cuadros del video (ver Backdrop.blurBand).
-    var onBand: ((CGImage?) -> Void)?
+    /// La franja llega como IOSurface (se pone directamente como contenido de una capa).
+    var onBand: ((IOSurface) -> Void)?
+    private nonisolated let bandRenderer = BandRenderer()
     var screenSize: CGSize = .zero
     private var outputs: [ObjectIdentifier: AVPlayerItemVideoOutput] = [:]
     /// Vistas que muestran los cuadros del video en una capa normal (la portada pequeña). Una
@@ -403,13 +439,24 @@ final class MotionPlayer: ObservableObject {
         }
     }
 
+    /// Lado mayor de los cuadros que se sacan del video.
+    private static let frameMaxPixels: CGFloat = 720
+
     /// Toma el cuadro nuevo del video (si lo hay) y calcula su franja desenfocada en otra cola.
     private func pullBand() {
         guard let item = player.currentItem else { return }
         // Cada copia del bucle (AVPlayerLooper las crea al cargar) necesita su propia salida.
         guard let out = outputs[ObjectIdentifier(item)] else {
+            // Los cuadros se piden ya reducidos al tamaño en que se usan (la portada pequeña mide
+            // como mucho 340 pt = 680 px; la franja es un desenfoque a 1/4): convertir cada cuadro
+            // del video a 2000-3000 px costaba mucha CPU y memoria y no se veía mejor.
+            let video = item.presentationSize
+            guard video.width > 0, video.height > 0 else { return }
+            let k = min(1, Self.frameMaxPixels / max(video.width, video.height))
             let out = AVPlayerItemVideoOutput(pixelBufferAttributes: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: Int((video.width * k).rounded()),
+                kCVPixelBufferHeightKey as String: Int((video.height * k).rounded()),
                 kCVPixelBufferMetalCompatibilityKey as String: true,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
             ])
@@ -425,8 +472,9 @@ final class MotionPlayer: ObservableObject {
         bandBusy = true
         let screen = screenSize
         nonisolated(unsafe) let pb = buffer
+        let renderer = bandRenderer
         Self.bandQueue.async {
-            let band = Backdrop.blurBand(CIImage(cvPixelBuffer: pb), screen: screen)
+            let band = renderer.render(pb, screen: screen)
             nonisolated(unsafe) let b = band
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in

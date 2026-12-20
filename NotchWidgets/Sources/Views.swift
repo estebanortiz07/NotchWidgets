@@ -366,6 +366,94 @@ struct MusicEars: View {
     }
 }
 
+/// Barra de progreso dibujada con capas: al sonar, Core Animation la lleva sola hasta el final de
+/// la canción a velocidad constante; solo se vuelve a encarrilar si la posición real se aparta
+/// (un salto, una pausa, otra canción).
+struct ProgressTrack: NSViewRepresentable {
+    var fraction: Double
+    /// Fracción de la canción por segundo (1 / duración).
+    var rate: Double
+    var playing: Bool
+    var trackOpacity: Double
+
+    func makeNSView(context: Context) -> TrackView { TrackView() }
+    func updateNSView(_ v: TrackView, context: Context) {
+        v.update(fraction: fraction, rate: rate, playing: playing, trackOpacity: trackOpacity)
+    }
+
+    final class TrackView: NSView {
+        private let track = CALayer()
+        private let fill = CALayer()
+        private var anchorFraction = 0.0
+        private var anchorTime = CACurrentMediaTime()
+        private var rate = 0.0
+        private var playing = false
+        private var laidOutSize = CGSize.zero
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            fill.backgroundColor = .white
+            fill.anchorPoint = CGPoint(x: 0, y: 0.5)
+            for l in [track, fill] {
+                l.actions = ["bounds": NSNull(), "position": NSNull(), "cornerRadius": NSNull(),
+                             "backgroundColor": NSNull()]
+                layer?.addSublayer(l)
+            }
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        /// Dónde debería ir ahora según el último punto de partida.
+        private var expected: Double {
+            playing ? min(1, anchorFraction + (CACurrentMediaTime() - anchorTime) * rate) : anchorFraction
+        }
+
+        func update(fraction: Double, rate: Double, playing: Bool, trackOpacity: Double) {
+            track.backgroundColor = NSColor(white: 1, alpha: trackOpacity).cgColor
+            // Tolerancia: un tercio de segundo de canción (las lecturas de Música tienen ese margen).
+            let tolerance = playing ? max(rate * 0.35, 0.0005) : 0.00005
+            // También si macOS quitó la animación (p. ej. al mover la ventana entre pantallas).
+            let lost = self.playing && fill.animation(forKey: "progress") == nil && anchorFraction < 1
+            if lost || playing != self.playing || abs(rate - self.rate) > 1e-9 || abs(expected - fraction) > tolerance {
+                restart(from: fraction, rate: rate, playing: playing)
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            guard bounds.size != laidOutSize else { return }
+            laidOutSize = bounds.size
+            let h = bounds.height
+            track.frame = bounds
+            track.cornerRadius = h / 2
+            fill.cornerRadius = h / 2
+            restart(from: expected, rate: rate, playing: playing)
+        }
+
+        private func restart(from f: Double, rate: Double, playing: Bool) {
+            anchorFraction = f; anchorTime = CACurrentMediaTime()
+            self.rate = rate; self.playing = playing
+            let w = bounds.width, h = bounds.height
+            fill.removeAnimation(forKey: "progress")
+            fill.position = CGPoint(x: 0, y: h / 2)
+            let start = w * CGFloat(f)
+            // El valor de base es la posición actual: si la animación se perdiera, la barra se
+            // queda donde iba (nunca salta al final).
+            fill.bounds = CGRect(x: 0, y: 0, width: start, height: h)
+            if playing, rate > 0, f < 1 {
+                let a = CABasicAnimation(keyPath: "bounds.size.width")
+                a.fromValue = start
+                a.toValue = w
+                a.duration = (1 - f) / rate
+                a.timingFunction = CAMediaTimingFunction(name: .linear)
+                a.fillMode = .forwards
+                a.isRemovedOnCompletion = false
+                fill.add(a, forKey: "progress")
+            }
+        }
+    }
+}
+
 /// Ondas de "sonando" animadas en el servidor de dibujo del sistema: la app no hace nada por
 /// fotograma, así que no gasta CPU mientras suena música.
 struct WaveformBars: NSViewRepresentable {
@@ -592,21 +680,19 @@ struct SeekBar: View {
     @GestureState private var scrub: Double?
 
     var body: some View {
-        // 4 veces por segundo mientras suena (y una animación lineal entre medias): la barra
-        // avanza continua en vez de a saltos. En pausa casi no se redibuja.
-        TimelineView(.periodic(from: .now, by: music.isPlaying && isActive ? 0.25 : 3600)) { ctx in
-            let live = music.position(at: ctx.date)
-            let pos = scrub.map { $0 * music.duration } ?? live
+        // La barra la anima macOS sola (Core Animation), de forma continua y sin trabajo de la app;
+        // aquí solo se actualizan los tiempos, una vez por segundo y justo cuando cambia el segundo.
+        let playing = music.isPlaying && isActive
+        TimelineView(.periodic(from: Self.nextSecond(music), by: playing ? 1 : 3600)) { ctx in
+            let pos = scrub.map { $0 * music.duration } ?? music.position(at: ctx.date)
             VStack(spacing: spacing) {
                 GeometryReader { geo in
                     let w = max(geo.size.width, 1)
-                    let fraction = music.duration > 0 ? min(max(pos / music.duration, 0), 1) : 0
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(trackOpacity))
-                        Capsule().fill(.white)
-                            .frame(width: w * fraction)
-                            .animation(scrub == nil ? .linear(duration: 0.25) : nil, value: fraction)
-                    }
+                    let now = scrub.map { $0 * music.duration } ?? music.position()
+                    ProgressTrack(fraction: music.duration > 0 ? min(max(now / music.duration, 0), 1) : 0,
+                                  rate: music.duration > 0 ? 1 / music.duration : 0,
+                                  playing: playing && scrub == nil,
+                                  trackOpacity: trackOpacity)
                     .frame(height: scrub == nil ? barHeight : barHeight * 1.8)
                     .frame(maxHeight: .infinity)          // centrada en una zona más alta, fácil de tocar
                     .contentShape(Rectangle())
@@ -636,6 +722,13 @@ struct SeekBar: View {
             }
         }
         .help("Haz clic o arrastra para adelantar")
+    }
+
+    /// El próximo instante en que la canción cambia de segundo (un poco después, para no
+    /// redondear hacia atrás).
+    @MainActor private static func nextSecond(_ music: MusicModel) -> Date {
+        let p = music.position()
+        return Date().addingTimeInterval(p.rounded(.down) + 1 - p + 0.02)
     }
 
     static func time(_ s: Double) -> String {

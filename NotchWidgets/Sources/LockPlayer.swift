@@ -153,6 +153,9 @@ final class LockScreenController {
         isLocked = false
         update()
         motion.set(url: nil)
+        // Suelta las imágenes grandes del bloqueo (se vuelven a abrir del disco al bloquear).
+        art.purge(); artKey = ""
+        still = nil; stillBand = nil
         unlockPoll?.invalidate(); unlockPoll = nil
         if let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
     }

@@ -93,19 +93,28 @@ enum Backdrop {
     /// mismo encuadre "aspect fill" que se usa en pantalla. Mide `screen.width × bandHeight`
     /// puntos, a `bandScale` de resolución.
     nonisolated static func blurBand(_ image: CIImage, screen: CGSize) -> CGImage? {
+        guard let (blurred, band) = bandImage(image, screen: screen) else { return nil }
+        return ciContext.createCGImage(blurred, from: band, format: .RGBA8,
+                                       colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+    }
+
+    /// La franja sin dibujar todavía (receta de Core Image) y su rectángulo.
+    /// - fast: escala simple (para cada cuadro del video; con un desenfoque tan grande no se
+    ///   nota la diferencia y cuesta mucho menos). La portada fija usa la de alta calidad.
+    nonisolated static func bandImage(_ image: CIImage, screen: CGSize, fast: Bool = false) -> (CIImage, CGRect)? {
         let size = image.extent.size
         guard size.width > 0, size.height > 0 else { return nil }
         let target = CGSize(width: (screen.width * bandScale).rounded(), height: (screen.height * bandScale).rounded())
         let s = max(target.width / size.width, target.height / size.height)
-        let scaled = image
-            .transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
-            .applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: s, kCIInputAspectRatioKey: 1])
+        let origin = image.transformed(by: CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY))
+        let scaled = fast
+            ? origin.transformed(by: CGAffineTransform(scaleX: s, y: s), highQualityDownsample: false)
+            : origin.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: s, kCIInputAspectRatioKey: 1])
         let placed = scaled.transformed(by: CGAffineTransform(
             translationX: (target.width - size.width * s) / 2, y: (target.height - size.height * s) / 2))
         let band = CGRect(x: 0, y: 0, width: target.width, height: (bandHeight * bandScale).rounded())
         let blurred = placed.clampedToExtent().applyingGaussianBlur(sigma: bandSigma).cropped(to: band)
-        return ciContext.createCGImage(blurred, from: band, format: .RGBA8,
-                                       colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        return (blurred, band)
     }
 
     nonisolated static func blurBand(_ image: CGImage, screen: CGSize) -> CGImage? {
@@ -223,6 +232,39 @@ enum Backdrop {
     }
 }
 
+// MARK: - Franja del video, cuadro a cuadro
+
+/// Dibuja la franja desenfocada de cada cuadro del video directamente en superficies de la GPU
+/// (IOSurface) que se reutilizan, y la capa las muestra tal cual. Antes cada cuadro se copiaba
+/// de la GPU a una imagen nueva en memoria y de vuelta a la pantalla (~13 % de CPU).
+/// Solo se usa desde una cola (la de MotionPlayer).
+final class BandRenderer: @unchecked Sendable {
+    /// Tres superficies que se turnan: mientras la pantalla muestra una, se dibuja otra.
+    private var pool: [CVPixelBuffer] = []
+    private var next = 0
+    private let space = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    func render(_ frame: CVPixelBuffer, screen: CGSize) -> IOSurface? {
+        guard let (blurred, rect) = Backdrop.bandImage(CIImage(cvPixelBuffer: frame), screen: screen, fast: true) else { return nil }
+        let w = Int(rect.width), h = Int(rect.height)
+        if pool.first.map({ CVPixelBufferGetWidth($0) != w || CVPixelBufferGetHeight($0) != h }) ?? true {
+            pool = (0..<3).compactMap { _ in
+                var pb: CVPixelBuffer?
+                CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, [
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+                    kCVPixelBufferMetalCompatibilityKey as String: true,
+                ] as CFDictionary, &pb)
+                return pb
+            }
+        }
+        guard !pool.isEmpty else { return nil }
+        let pb = pool[next % pool.count]
+        next &+= 1
+        Backdrop.ciContext.render(blurred, to: pb, bounds: rect, colorSpace: space)
+        return CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue()
+    }
+}
+
 // MARK: - Vista con capas
 
 /// Dibuja su parte del fondo (`region`) con Core Animation: rápido y sin pasar por SwiftUI.
@@ -310,8 +352,9 @@ final class BackdropView: NSView {
         CATransaction.commit()
     }
 
-    /// Un cuadro nuevo de la franja desenfocada del video (unas 30 veces por segundo).
-    func setVideoBand(_ band: CGImage?) {
+    /// Un cuadro nuevo de la franja desenfocada del video (unas 30 veces por segundo): una
+    /// IOSurface (cuadro del video) o un CGImage (portada fija).
+    func setVideoBand(_ band: Any?) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if let band {
