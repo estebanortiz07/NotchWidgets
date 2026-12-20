@@ -48,6 +48,20 @@ enum MusicEvents {
         return (name, isLocal, data?.isEmpty == false ? data : nil)
     }
 
+    /// La canción que suena es un archivo propio o compartido (no de Apple Music).
+    static func currentIsLocalFile() -> Bool {
+        let cls = get(property("pcls", of: property("pTrk", of: .null())))?.typeCodeValue
+        return cls == code("cFlT") || cls == code("cShT")
+    }
+
+    /// Muestra y selecciona en Música la canción que suena (en la biblioteca o en la cola).
+    @discardableResult
+    static func revealCurrentTrack() -> Int? {
+        let e = event("hook", "Revl")
+        e.setParam(property("pTrk", of: .null()), forKeyword: AEKeyword(keyDirectObject))
+        return perform(e, wait: true).1
+    }
+
     // MARK: - Piezas
 
     private static func get(_ spec: NSAppleEventDescriptor) -> NSAppleEventDescriptor? {

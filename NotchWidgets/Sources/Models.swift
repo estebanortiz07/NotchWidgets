@@ -10,6 +10,8 @@ final class NotchModel: ObservableObject {
     /// Meses que avanzaste (+) o retrocediste (-) en el calendario.
     @Published var calendarMonthOffset = 0
     var screen: NSScreen?
+    /// Cierra el notch (lo pone la app al arrancar).
+    var collapse: (() -> Void)?
 
     /// Tamaño del notch abierto (sin contar las curvas superiores).
     var expandedSize: CGSize { CGSize(width: 760, height: notchSize.height + 172) }
@@ -18,7 +20,7 @@ final class NotchModel: ObservableObject {
     var windowSize: CGSize { CGSize(width: expandedSize.width + 80, height: expandedSize.height + 20) }
 }
 
-struct BatteryInfo {
+struct BatteryInfo: Equatable {
     var percent: Int
     var isCharging: Bool
     var onAC: Bool

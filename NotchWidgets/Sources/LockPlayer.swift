@@ -471,11 +471,12 @@ struct TransportButtons: View {
             Button { music.playPause() } label: {
                 Image(systemName: music.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: playSize))
+                    .contentTransition(.symbolEffect(.replace.downUp))
                     .frame(width: playSize + 6)
             }
             Button { music.next() } label: { Image(systemName: "forward.fill").font(.system(size: sideSize)) }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressStyle())
         .contentShape(Rectangle())
     }
 }

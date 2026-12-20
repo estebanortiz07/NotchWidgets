@@ -110,7 +110,7 @@ struct ExpandedView: View {
                 .padding(.horizontal, 26)
 
             HStack(spacing: 10) {
-                MusicCard(music: music, isActive: isActive)
+                MusicCard(music: music, isActive: isActive) { model.collapse?() }
                     .frame(width: 250)
                 CalendarCard(model: model)
                     .frame(width: 240)
@@ -303,6 +303,18 @@ struct PillButton: ButtonStyle {
     }
 }
 
+/// Botón que se encoge un poco al pulsarlo, con muelle, como los controles del sistema.
+struct PressStyle: ButtonStyle {
+    var scale: CGFloat = 0.86
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .scaleEffect(configuration.isPressed ? scale : 1)
+            .opacity(configuration.isPressed ? 0.75 : 1)
+            .animation(.spring(response: 0.22, dampingFraction: 0.6), value: configuration.isPressed)
+    }
+}
+
 struct NoteCard: View {
     @AppStorage("quickNote") private var note = ""
 
@@ -345,12 +357,101 @@ struct MusicEars: View {
                 .frame(width: earWidth)
             Spacer().frame(width: notchWidth)
             // Las ondas con el color de la portada, como en la Dynamic Island.
-            Image(systemName: "waveform")
-                .symbolEffect(.variableColor.iterative, options: .repeating, isActive: music.isPlaying)
-                .foregroundStyle(music.accentColor)
-                .font(.system(size: 13, weight: .semibold))
+            // Barras que dibuja macOS por su cuenta (Core Animation): con el efecto de símbolo de
+            // SwiftUI la app redibujaba todo el notch en cada fotograma (~20 % de CPU sin tocar nada).
+            WaveformBars(color: music.artworkAccent ?? NSColor(white: 1, alpha: 0.85), playing: music.isPlaying)
+                .frame(width: 22, height: 14)
                 .frame(width: earWidth)
-                .animation(.easeInOut(duration: 0.4), value: music.artworkID)
+        }
+    }
+}
+
+/// Ondas de "sonando" animadas en el servidor de dibujo del sistema: la app no hace nada por
+/// fotograma, así que no gasta CPU mientras suena música.
+struct WaveformBars: NSViewRepresentable {
+    var color: NSColor
+    var playing: Bool
+
+    func makeNSView(context: Context) -> BarsView { BarsView() }
+    func updateNSView(_ v: BarsView, context: Context) { v.update(color: color, playing: playing) }
+
+    final class BarsView: NSView {
+        private var bars: [CALayer] = []
+        private var playing: Bool?
+        private var color: NSColor?
+        /// Alturas de reposo (pausa) y duraciones distintas para que no se muevan al unísono.
+        private static let rest: [CGFloat] = [0.35, 0.55, 0.4, 0.6]
+        private static let periods: [Double] = [0.42, 0.57, 0.36, 0.49]
+        private static let peaks: [CGFloat] = [0.95, 0.75, 1.0, 0.8]
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            for _ in 0..<4 {
+                let b = CALayer()
+                b.cornerRadius = 1.25
+                b.actions = ["position": NSNull(), "bounds": NSNull()]
+                layer?.addSublayer(b)
+                bars.append(b)
+            }
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func layout() {
+            super.layout()
+            let w: CGFloat = 2.5, gap: CGFloat = 2.6
+            let total = CGFloat(bars.count) * w + CGFloat(bars.count - 1) * gap
+            var x = (bounds.width - total) / 2
+            for (i, b) in bars.enumerated() {
+                let h = bounds.height * (playing == true ? Self.peaks[i] : Self.rest[i])
+                b.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+                b.position = CGPoint(x: x + w / 2, y: bounds.midY)
+                x += w + gap
+            }
+            if playing == true { startAnimations() }
+        }
+
+        func update(color: NSColor, playing: Bool) {
+            if color != self.color {
+                let first = self.color == nil
+                self.color = color
+                CATransaction.begin()
+                CATransaction.setAnimationDuration(first ? 0 : 0.4)
+                for b in bars { b.backgroundColor = color.cgColor }
+                CATransaction.commit()
+            }
+            guard playing != self.playing else { return }
+            self.playing = playing
+            if playing {
+                needsLayout = true
+            } else {
+                // Se quedan quietas en una altura baja, con una transición suave.
+                for (i, b) in bars.enumerated() {
+                    let from = b.presentation()?.bounds.height ?? b.bounds.height
+                    b.removeAnimation(forKey: "wave")
+                    let to = bounds.height * Self.rest[i]
+                    b.bounds.size.height = to
+                    let a = CABasicAnimation(keyPath: "bounds.size.height")
+                    a.fromValue = from; a.toValue = to; a.duration = 0.25
+                    a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    b.add(a, forKey: "settle")
+                }
+            }
+        }
+
+        private func startAnimations() {
+            let now = CACurrentMediaTime()
+            for (i, b) in bars.enumerated() where b.animation(forKey: "wave") == nil {
+                let a = CABasicAnimation(keyPath: "bounds.size.height")
+                a.fromValue = bounds.height * 0.25
+                a.toValue = bounds.height * Self.peaks[i]
+                a.duration = Self.periods[i]
+                a.autoreverses = true
+                a.repeatCount = .infinity
+                a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                a.beginTime = now - Double(i) * 0.13
+                b.add(a, forKey: "wave")
+            }
         }
     }
 }
@@ -358,6 +459,8 @@ struct MusicEars: View {
 struct MusicCard: View {
     @ObservedObject var music: MusicModel
     var isActive = true
+    /// Se llama al abrir Música desde la tarjeta (para cerrar el notch).
+    var onOpenMusic: () -> Void = {}
 
     var body: some View {
         Card(background: AnyView(ArtBackdrop(music: music))) {
@@ -391,29 +494,14 @@ struct MusicCard: View {
 
     private var playing: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                CoverImage(music: music) { ArtPlaceholder(symbolSize: 20) }
-                    .frame(width: 60, height: 60)
-                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
-                    .shadow(color: .black.opacity(0.4), radius: 6, y: 3)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(music.title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                    Text(music.artist)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.7))
-                        .lineLimit(1)
-                    Text(music.album)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.45))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
+            // Tocar la portada o el nombre abre la canción en Música.
+            Button {
+                music.openInMusic()
+                onOpenMusic()
+            } label: { header }
+            .buttonStyle(PressStyle(scale: 0.97))
+            .help("Abrir en Música")
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             SeekBar(music: music, barHeight: 4, trackOpacity: 0.15, labelSize: 9, labelOpacity: 0.45, spacing: 2,
                     isActive: isActive)
@@ -422,12 +510,39 @@ struct MusicCard: View {
                 Button { music.previous() } label: { Image(systemName: "backward.fill") }
                 Button { music.playPause() } label: {
                     Image(systemName: music.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 20))
+                        .contentTransition(.symbolEffect(.replace.downUp))
+                        .frame(width: 24)
                 }
                 Button { music.next() } label: { Image(systemName: "forward.fill") }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressStyle())
             .font(.system(size: 14))
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            CoverImage(music: music) { ArtPlaceholder(symbolSize: 20) }
+                .frame(width: 60, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.4), radius: 6, y: 3)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(music.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                Text(music.artist)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.7))
+                    .lineLimit(1)
+                Text(music.album)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+            }
         }
     }
 

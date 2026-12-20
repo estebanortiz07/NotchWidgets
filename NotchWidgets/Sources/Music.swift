@@ -167,11 +167,13 @@ final class MusicModel: ObservableObject {
         if let cached = artCache[album] {
             touchCache(album)
             setArtwork(cached, album: album, track: key, source: "caché")
+            prefetchLink(key: key, album: album)
             return
         }
         if album == shownArtAlbum, artwork != nil {
             // Otra canción del mismo álbum: misma portada, nada que buscar.
             setArtwork(currentArt, album: album, track: key, source: "mismo álbum")
+            prefetchLink(key: key, album: album)
             return
         }
         if artwork != nil {
@@ -252,8 +254,8 @@ final class MusicModel: ObservableObject {
         Task.detached(priority: .userInitiated) { [weak self] in
             var art: PreparedArt?
             let t0 = Date()
-            if let item = await CatalogCache.shared.album(artist: q.artist, album: q.album, title: q.title),
-               let url = Self.catalogImageURL(item) {
+            let item = await CatalogCache.shared.album(artist: q.artist, album: q.album, title: q.title)
+            if let item, let url = Self.catalogImageURL(item) {
                 let t1 = Date()
                 if let (data, _) = try? await Self.session.data(from: url) {
                     art = Self.prepareArtwork(data)
@@ -262,7 +264,10 @@ final class MusicModel: ObservableObject {
             }
             let found = art
             await MainActor.run { [weak self] in
-                guard let self, self.artworkKey == key else { return }
+                guard let self else { return }
+                if let item { self.catalogItems[album] = item }
+                guard self.artworkKey == key else { return }
+                self.prefetchLink(key: key, album: album)
                 if self.fileArtShown { return }   // ya está la del archivo
                 if let found {
                     self.remember(found, album: album)
@@ -285,6 +290,62 @@ final class MusicModel: ObservableObject {
         c.timeoutIntervalForRequest = 8
         return URLSession(configuration: c)
     }()
+
+    // MARK: Abrir en Música
+
+    /// Álbum del catálogo de cada álbum que sonó (para abrirlo en Apple Music).
+    private var catalogItems: [String: AlbumArtModel.Item] = [:]
+    /// Enlace de Apple Music de cada canción (título|artista|álbum).
+    private var trackLinks: [String: String] = [:]
+
+    /// Busca con calma el enlace de la canción dentro de su álbum (una consulta por álbum), para
+    /// que al tocar la portada se abra al instante.
+    private func prefetchLink(key: String, album: String) {
+        guard trackLinks[key] == nil, let id = catalogItems[album]?.collectionId else { return }
+        let title = self.title
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard let self, self.artworkKey == key else { return }   // ya cambió de canción
+            if let url = await CatalogCache.shared.trackURL(collectionId: id, title: title) {
+                if self.trackLinks.count > 200 { self.trackLinks.removeAll() }
+                self.trackLinks[key] = url
+            }
+        }
+    }
+
+    /// Abre en Música lo que está sonando: la canción dentro de su álbum en Apple Music, o en tu
+    /// biblioteca si es un archivo propio (o si no está en el catálogo).
+    func openInMusic() {
+        guard hasTrack, isMusicRunning,
+              let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleID) else {
+            openMusic(); return
+        }
+        let link = (trackLinks[trackKey] ?? catalogItems[albumID]?.collectionViewUrl).flatMap(Self.musicURL)
+        // Saber si es un archivo propio cuesta una pregunta rápida a Música (~10 ms).
+        MusicEvents.controls.async {
+            let local = MusicEvents.currentIsLocalFile()
+            if local || link == nil { MusicEvents.revealCurrentTrack() }
+            Self.log.notice("abrir en Música: \(local ? "archivo propio" : (link?.absoluteString ?? "sin enlace"), privacy: .public)")
+            DispatchQueue.main.async {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                if !local, let link {
+                    NSWorkspace.shared.open([link], withApplicationAt: app, configuration: config)
+                } else {
+                    NSWorkspace.shared.openApplication(at: app, configuration: config)
+                }
+            }
+        }
+    }
+
+    /// "https://music.apple.com/…?i=1&uo=4" → "music://music.apple.com/…?i=1" (lo abre Música).
+    private static func musicURL(_ link: String) -> URL? {
+        guard var c = URLComponents(string: link) else { return nil }
+        c.scheme = "music"
+        c.queryItems = c.queryItems?.filter { $0.name != "uo" }
+        if c.queryItems?.isEmpty == true { c.queryItems = nil }
+        return c.url
+    }
 
     // MARK: Caché de portadas por álbum
 
@@ -408,8 +469,17 @@ final class MusicModel: ObservableObject {
     private nonisolated static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     func playPause() { control(.playPause); isPlayingToggledLocally() }
-    func next() { control(.next) }
-    func previous() { control(.previous) }
+    func next() { control(.next); restartLocally() }
+    func previous() { control(.previous); restartLocally() }
+
+    /// Siguiente o anterior (que, pasados unos segundos, vuelve al inicio): la barra vuelve a
+    /// cero al instante, sin esperar a que Música avise.
+    private func restartLocally() {
+        guard isMusicRunning else { return }
+        lastSeek = Date()
+        objectWillChange.send()
+        basePosition = 0; baseDate = Date()
+    }
 
     /// Solo para el modo de prueba (--snapshot).
     func setPreviewArtwork(_ image: NSImage) {

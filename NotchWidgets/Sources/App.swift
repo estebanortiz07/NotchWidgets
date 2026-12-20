@@ -91,6 +91,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Si la app se cerró con la portada puesta de fondo, devuelve el fondo original.
         WallpaperSwap.restoreIfNeeded()
         createPanel()
+        model.collapse = { [weak self] in self?.setExpanded(false, restoreFocus: false) }
         createStatusItem()
         layout()
         musicModel.refresh()
@@ -208,17 +209,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func setExpanded(_ expanded: Bool) {
+    /// - restoreFocus: al cerrar, devolver el teclado a la app de antes (no si se acaba de abrir
+    ///   otra, p. ej. Música desde la tarjeta).
+    private func setExpanded(_ expanded: Bool, restoreFocus: Bool = true) {
         guard model.isExpanded != expanded else { return }
         if expanded {
             previousApp = NSWorkspace.shared.frontmostApplication
         } else if panel.isKeyWindow {
-            // Devuelve el teclado a la app que estabas usando.
             panel.makeFirstResponder(nil)
-            previousApp?.activate()
+            if restoreFocus { previousApp?.activate() }
         }
         if expanded {
-            model.battery = BatteryInfo.read()
+            // La batería se lee fuera del hilo principal y solo se publica si cambió: así no se
+            // redibuja nada a mitad de la animación de apertura.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let b = BatteryInfo.read()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self, self.model.battery != b else { return }
+                        self.model.battery = b
+                    }
+                }
+            }
             musicModel.refresh()
         }
         if !expanded { model.calendarMonthOffset = 0 } // al cerrar vuelve al mes actual

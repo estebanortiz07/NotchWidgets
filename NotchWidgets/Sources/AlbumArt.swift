@@ -73,6 +73,7 @@ final class AlbumArtModel: ObservableObject {
         let artistName: String?
         let collectionViewUrl: String?
         let artworkUrl100: String?
+        var collectionId: Int? = nil
     }
 
     private nonisolated static func fetch(artist: String, album: String, title: String) async -> Result {
@@ -158,7 +159,18 @@ final class AlbumArtModel: ObservableObject {
 
     private nonisolated static func item(_ d: [String: Any]) -> Item {
         Item(collectionName: d["collectionName"] as? String, artistName: d["artistName"] as? String,
-             collectionViewUrl: d["collectionViewUrl"] as? String, artworkUrl100: d["artworkUrl100"] as? String)
+             collectionViewUrl: d["collectionViewUrl"] as? String, artworkUrl100: d["artworkUrl100"] as? String,
+             collectionId: d["collectionId"] as? Int)
+    }
+
+    /// Canciones de un álbum del catálogo: (nombre normalizado, enlace a la canción).
+    nonisolated static func albumTracks(collectionId: Int, country: String) async -> [(name: String, url: String)] {
+        let list = await lookup(["id": "\(collectionId)", "entity": "song", "limit": "200", "country": country])
+        return list.compactMap { d in
+            guard (d["wrapperType"] as? String) == "track", let name = d["trackName"] as? String,
+                  let url = d["trackViewUrl"] as? String else { return nil }
+            return (normalize(name), url)
+        }
     }
 
     /// Busca el álbum exacto. Si no lo encuentra con certeza, no devuelve nada: es mejor quedarse
@@ -511,5 +523,29 @@ actor CatalogCache {
         if let item { done[key] = item }
         if done.count > 300 { done.removeAll() }
         return item
+    }
+
+    /// Ya encontrado (sin buscar nada nuevo).
+    func cachedAlbum(artist: String, album: String, title: String) -> AlbumArtModel.Item? {
+        done[AlbumArtModel.key(artist: artist, album: album, title: title)] ?? nil
+    }
+
+    private var tracks: [Int: [(name: String, url: String)]] = [:]
+
+    /// Enlace de Apple Music a la canción dentro de su álbum. Una sola consulta por álbum.
+    func trackURL(collectionId: Int, title: String) async -> String? {
+        let list: [(name: String, url: String)]
+        if let hit = tracks[collectionId] {
+            list = hit
+        } else {
+            let country = (Locale.current.region?.identifier ?? "US").lowercased()
+            list = await AlbumArtModel.albumTracks(collectionId: collectionId, country: country)
+            if !list.isEmpty { tracks[collectionId] = list }
+            if tracks.count > 100 { tracks.removeAll() }
+        }
+        let t = AlbumArtModel.normalize(title)
+        let bare = AlbumArtModel.normalize(title, dropParentheses: true)
+        return list.first { $0.name == t }?.url
+            ?? list.first { AlbumArtModel.normalize($0.name, dropParentheses: true) == bare }?.url
     }
 }
