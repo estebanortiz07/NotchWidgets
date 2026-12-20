@@ -9,7 +9,7 @@ App nativa para macOS que convierte el notch del MacBook en un panel de widgets,
 | Widget | Qué hace |
 |---|---|
 | **Fecha y batería** | La fecha a la izquierda del notch y el porcentaje de batería a la derecha (verde si está cargando, rojo si baja del 20 %). |
-| **Apple Music** | Portada, canción, artista, álbum, barra de progreso y botones de anterior / reproducir-pausa / siguiente. La tarjeta lleva de fondo la portada muy desenfocada (como el reproductor del iPhone). Con el notch cerrado, mientras suena algo, muestra la portada a la izquierda y unas ondas animadas a la derecha, del color de la portada, como en la Dynamic Island. Al abrir y cerrar, el contenido queda recortado dentro de la forma negra y se apaga antes de que el notch se encoja, así nada queda flotando. |
+| **Apple Music** | Portada, canción, artista, álbum, barra de progreso y botones de anterior / reproducir-pausa / siguiente. La tarjeta lleva de fondo la portada muy desenfocada (como el reproductor del iPhone). **Tocar la portada o el nombre de la canción abre Música** en esa canción: si es de Apple Music, abre su álbum con la canción marcada; si es un archivo tuyo, la muestra en tu biblioteca. El notch se cierra al instante. Los botones se encogen un poco al pulsarlos, y la barra vuelve a cero en cuanto pasas de canción, sin esperar a Música. Con el notch cerrado, mientras suena algo, muestra la portada a la izquierda y unas ondas animadas a la derecha, del color de la portada, como en la Dynamic Island. Las ondas las anima macOS por su cuenta (Core Animation), así que la app casi no gasta CPU mientras suena música (~0,2 %). Al abrir y cerrar, el contenido queda recortado dentro de la forma negra y se apaga antes de que el notch se encoja, así nada queda flotando. |
 | **Calendario** | El mes actual con el día de hoy en rojo. Las flechas ‹ › cambian de mes y el botón **Hoy** (o tocar el nombre del mes) vuelve al actual. Al cerrar el notch vuelve solo al mes actual. |
 | **Nota rápida** | Un bloc de texto que se guarda solo. |
 | **Música en la pantalla de bloqueo** | Cuando el Mac está bloqueado y suena algo en Música, aparece el reproductor a pantalla completa (ver abajo). Con el botón ↘↖ se minimiza a una tarjeta con la portada, el progreso y los botones; tocar su portada lo vuelve a agrandar. La app recuerda cuál dejaste: si lo minimizas, la próxima vez aparece pequeño, y si lo agrandas, aparece en grande. Desaparece al desbloquear o si se detiene la música. |
@@ -57,7 +57,7 @@ El segundo comando registra la app para que se abra sola al iniciar sesión. Tam
 
 La información de la canción llega por una notificación pública de la app Música. La posición se lee con AppleScript, y la portada y los controles van con Apple Events directos (más rápidos, por su propia cola: los botones responden al instante aunque Música tarde en entregar una portada). Por eso la primera vez macOS pregunta si NotchWidgets puede controlar Música: responde **Aceptar**. Si lo rechazaste, actívalo en Configuración del Sistema › Privacidad y seguridad › Automatización.
 
-NotchWidgets nunca abre Música por su cuenta: si está cerrada, la tarjeta muestra un botón **Abrir Música**.
+NotchWidgets nunca abre Música por su cuenta: si está cerrada, la tarjeta muestra un botón **Abrir Música**. Para que al tocar la portada se abra la canción exacta, la app busca (una sola vez por álbum, en segundo plano) el enlace de la canción en la API pública de iTunes.
 
 > Como la app está firmada ad-hoc, cada vez que la recompilas macOS puede volver a pedir este permiso.
 
