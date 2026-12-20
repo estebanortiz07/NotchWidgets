@@ -57,7 +57,7 @@ El segundo comando registra la app para que se abra sola al iniciar sesión. Tam
 
 La información de la canción llega por una notificación pública de la app Música. La posición se lee con AppleScript, y la portada y los controles van con Apple Events directos (más rápidos, por su propia cola: los botones responden al instante aunque Música tarde en entregar una portada). Por eso la primera vez macOS pregunta si NotchWidgets puede controlar Música: responde **Aceptar**. Si lo rechazaste, actívalo en Configuración del Sistema › Privacidad y seguridad › Automatización.
 
-NotchWidgets nunca abre Música por su cuenta: si está cerrada, la tarjeta muestra un botón **Abrir Música**. Para que al tocar la portada se abra la canción exacta, la app busca (una sola vez por álbum, en segundo plano) el enlace de la canción en la API pública de iTunes.
+NotchWidgets nunca abre Música por su cuenta: si está cerrada, la tarjeta muestra un botón **Abrir Música**. Para que al tocar la portada se abra la canción exacta, la app busca el enlace de la canción en la API pública de iTunes al abrir el notch (una sola consulta por álbum).
 
 > Como la app está firmada ad-hoc, cada vez que la recompilas macOS puede volver a pedir este permiso.
 
@@ -74,7 +74,7 @@ En pantalla completa, las ventanas dejan libre una zona pequeña abajo al centro
 - **Toda la pantalla se mueve.** El fondo lo dibujan tres ventanas con Core Animation: una arriba (con los controles) y dos abajo, a los lados de la foto de usuario y la contraseña. Las tres muestran el mismo video, del mismo reproductor, así que van perfectamente sincronizadas. Solo queda libre un recuadro detrás de la foto y la contraseña (las ventanas no pueden taparlas sin ocultarlas), y el video se difumina al llegar a él.
 - **Detrás de la contraseña.** macOS dibuja la foto y la contraseña sobre el fondo de pantalla, así que, mientras el reproductor está a pantalla completa, la app pone de fondo la misma portada fija con las mismas sombras (dibujada píxel a píxel igual que las ventanas, sin costuras). Al volver al reproductor pequeño, al desbloquear o al cerrar la app, devuelve el fondo original. Lo guarda antes de cambiarlo, así que si la app se cerrara de golpe, lo restaura la próxima vez que se abra. Se puede desactivar en el menú.
 - **¿Por qué no hay video detrás de la contraseña?** Se probó en la pantalla bloqueada con franjas de colores puestas con distintas técnicas (espacios de SkyLight de nivel 1, 100, 200, 300 y 400, y ventanas normales a varios niveles). macOS dibuja el fondo y la contraseña en una misma ventana: todo lo que va debajo queda oculto y todo lo que va encima tapa la contraseña. Por eso esa zona es una imagen fija, lo más pequeña posible (medida sobre una captura real) y con un borde de solo 45 pt.
-- **Franja desenfocada.** La parte de abajo de la pantalla (360 pt) se desenfoca, como en el reproductor de iOS. El desenfoque del video se calcula en vivo (unas 30 veces por segundo, a 1/4 de resolución, con Core Image en la GPU) a partir de los cuadros del propio video, y el fondo de pantalla lleva el mismo desenfoque de la imagen fija. Así la zona quieta de la contraseña no se distingue del video que la rodea.
+- **Franja desenfocada.** La parte de abajo de la pantalla (360 pt) se desenfoca, como en el reproductor de iOS. El desenfoque del video se calcula en vivo (unas 30 veces por segundo, a 1/4 de resolución, con Core Image en la GPU, directamente en superficies de la GPU que se reutilizan) a partir de los cuadros del propio video, y el fondo de pantalla lleva el mismo desenfoque de la imagen fija. Así la zona quieta de la contraseña no se distingue del video que la rodea.
 - **Cambio de canción sin cortes.** Mientras llega la portada de la canción nueva se queda la anterior (nunca se ve negro). La imagen nueva, su franja desenfocada y el fondo de pantalla se preparan juntos en segundo plano, y las ventanas cambian en el mismo momento en que se pone el fondo, con un fundido. El video anterior se desvanece antes de cambiar al nuevo. Las canciones del mismo álbum no vuelven a buscar nada: el video sigue en bucle sin cortes.
 - **Transiciones fluidas.** El fondo de pantalla se prepara en segundo plano en cuanto se conoce la portada, y abrir o cerrar la letra no lo cambia: solo oscurece el video con un degradado. Las consultas a Música (AppleScript) también van en segundo plano, para no frenar las animaciones.
 - **Datos siempre de la canción actual.** Una lectura de Música pedida justo antes de un cambio de canción puede llegar después y traer la canción anterior; ahora se descarta, así que ni el título ni la portada vuelven atrás un instante.
@@ -87,6 +87,24 @@ En pantalla completa, las ventanas dejan libre una zona pequeña abajo al centro
   - Cada carga queda en el registro del sistema, con su origen y lo que tardó: `log stream --predicate 'subsystem == "local.notchwidgets"'`.
 - **Portada en alta resolución.** La de la app Música suele ser pequeña; la app busca el álbum en la API pública de búsqueda de iTunes y descarga la portada a 2000×2000. Solo acepta un álbum con el mismo nombre y del mismo artista (busca por nombre, luego entre todos los álbumes del artista y por último por la canción); si no lo encuentra con certeza, usa la portada de Música en vez de arriesgarse a mostrar la de otro álbum.
 - **Portadas animadas.** La página pública del álbum en music.apple.com incluye los videos de la portada animada (`motionDetailSquare` / `motionDetailTall`, en HLS) y un cuadro fijo de cada uno. Si el álbum tiene, el video se reproduce sin sonido y en bucle a toda pantalla, y el cuadro fijo (con el mismo encuadre) es el que va detrás de la contraseña. No es una API oficial: si Apple cambia su página, se muestra la portada fija.
+
+## Rendimiento
+
+Medido en un MacBook con notch, con música sonando:
+
+| Situación | CPU | Memoria |
+|---|---|---|
+| Notch cerrado | ~0 % (antes ~20 %) | ~45–95 MB (antes llegaba a 236 MB, con picos de 400 MB) |
+| Notch abierto, barra de progreso | 0,3 % (antes 4,8 %) | — |
+| Pantalla de bloqueo con portada animada | ~13 % en la prueba aislada (antes ~23 %); ~20 % en el Mac real, casi todo es reproducir el video | 150–165 MB, estable |
+
+Lo que se hizo, sin cambiar nada de lo que se ve:
+
+- **Animaciones que dibuja macOS.** Las ondas del notch cerrado y la barra de progreso son capas de Core Animation: el sistema las mueve por su cuenta y la app no hace nada en cada fotograma. Con SwiftUI se redibujaba todo el notch 60–120 veces por segundo. Los tiempos de la barra se actualizan una vez por segundo, justo cuando cambia el segundo de la canción.
+- **Video a la medida.** Los cuadros que se sacan del video animado se piden ya a 720 px (lo que mide como mucho la portada pequeña), no a 2000–3000 px. La franja desenfocada se dibuja directamente en tres superficies de la GPU que se turnan, en vez de copiar cada cuadro a la memoria y de vuelta (la diferencia con el método anterior es de 0,5/255 de media, invisible).
+- **Memoria del bloqueo.** La portada grande y el cuadro de la animación (imágenes de 2000–3000 px, 6–13 MB cada una ya abiertas) se guardaban para todos los álbumes que sonaban con el Mac bloqueado, sin límite. Ahora solo se guardan los 2 últimos y se sueltan al desbloquear; las descargas quedan en una caché en disco (`~/Library/Caches/local.notchwidgets`), así que al volver a bloquear se abren en milisegundos.
+- **Portadas del notch.** Las 4 últimas quedan abiertas (volver atrás es instantáneo); las 40 anteriores se guardan comprimidas (~100 KB en vez de ~2 MB) y se abren en ~10–20 ms si vuelven a sonar.
+- **Menos consultas al catálogo.** El enlace de la canción para abrirla en Música se busca al abrir el notch, no con cada canción que pasa: el catálogo limita las consultas por minuto y así quedan para las portadas.
 
 ## Letra
 
