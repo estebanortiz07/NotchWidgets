@@ -91,7 +91,7 @@ El notch negro, y debajo los widgets de cristal, con las ondas de la música. Es
 ## Compilar
 
 ```bash
-./build.sh
+bash build.sh
 ```
 
 Crea `build/NotchWidgets.app`, firmada con tu identidad de desarrollo (o ad-hoc si no hay ninguna).
