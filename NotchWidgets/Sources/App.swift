@@ -52,6 +52,35 @@ struct NotchWidgetsMain {
             }
             return
         }
+        // Prueba: `--music-probe` lee de Música lo que usan los botones nuevos, lo escribe en el
+        // registro y vuelve a poner el aleatorio como estaba (no cambia nada). Abrir con `open -n`.
+        if CommandLine.arguments.contains("--music-probe") {
+            // Lectura directa frente a la misma pregunta en AppleScript: mismos datos y cuánto tardan.
+            let t0 = Date(); let now = MusicEvents.now(); let t1 = Date()
+            let script = NSAppleScript(source: "tell application \"Music\" to return (player state as text) & linefeed & (name of current track) & linefeed & (artist of current track) & linefeed & (album of current track) & linefeed & (album artist of current track) & linefeed & (duration of current track) & linefeed & (player position)")
+            let old = script?.executeAndReturnError(nil).stringValue?.components(separatedBy: "\n") ?? []; let t2 = Date()
+            if case .track(let n) = now, old.count == 7 {
+                func num(_ s: String) -> Double { Double(s.replacingOccurrences(of: ",", with: ".")) ?? -1 }
+                let equal = [n.isPlaying == (old[0] == "playing"), n.title == old[1], n.artist == old[2], n.album == old[3], n.albumArtist == old[4], abs(n.duration - num(old[5])) < 0.01, abs(n.position - num(old[6])) < 1.5]
+                Shared.log.notice("prueba de Música: lectura directa igual \(String(describing: equal), privacy: .public), \(Int(t1.timeIntervalSince(t0) * 1000)) ms; AppleScript \(Int(t2.timeIntervalSince(t1) * 1000)) ms")
+            } else { Shared.log.notice("prueba de Música: lectura directa \(String(describing: now).prefix(12), privacy: .public), AppleScript \(old.count) datos") }
+            let s = MusicEvents.state()
+            let same = s.shuffle.map { MusicEvents.set("pShE", ofTrack: false, .init(boolean: $0)) ?? 0 } ?? -1
+            Shared.log.notice("prueba de Música: favorita \(String(describing: s.favorited), privacy: .public), menos \(String(describing: s.disliked), privacy: .public), aleatorio \(String(describing: s.shuffle), privacy: .public), repetir \(s.repeatCode ?? "nil", privacy: .public), volumen \(s.volume ?? -1), escribir \(same)")
+            let end = Date().addingTimeInterval(8)
+            var pending = 3
+            MusicModel.script("tell application \"Music\" to return (count of (every track of library playlist 1 whose date added > ((current date) - 1200))) as text") { r, e in
+                Shared.log.notice("prueba de Música: agregadas a la biblioteca en 20 min \(r ?? "nil", privacy: .public), error \(e ?? 0)"); pending -= 1
+            }
+            MusicModel.script("tell application \"Music\" to return (count of (every user playlist whose smart is false and special kind is none)) as text") { r, e in
+                Shared.log.notice("prueba de Música: playlists \(r ?? "nil", privacy: .public), error \(e ?? 0)"); pending -= 1
+            }
+            MusicModel.script("tell application \"Music\" to return (count of AirPlay devices) as text") { r, e in
+                Shared.log.notice("prueba de Música: AirPlay \(r ?? "nil", privacy: .public), error \(e ?? 0)"); pending -= 1
+            }
+            while pending > 0, Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            return
+        }
         // `NotchWidgets --enable-login` activa el inicio automático y sale.
         if CommandLine.arguments.contains("--enable-login") {
             do {
@@ -62,6 +91,7 @@ struct NotchWidgetsMain {
             }
             return
         }
+        guard AutomationRelay.startIfRelay() else { return }
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.accessory) // sin icono en el Dock
@@ -82,6 +112,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = NotchModel()
     private let musicModel = MusicModel()
     private var lockScreen: LockScreenController!
+    private var desktopWidgets: DesktopWidgets!
+    private var desk: DeskController!
+    /// Abierto desde un widget de escritorio: no se cierra hasta que el ratón entre y salga, o se
+    /// haga clic en otro sitio.
+    private var pinnedOpen = false
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var pendingWork: DispatchWorkItem?
@@ -94,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.collapse = { [weak self] in self?.setExpanded(false, restoreFocus: false) }
         createStatusItem()
         layout()
+        musicModel.isPreview = CommandLine.arguments.contains("--preview")
         musicModel.refresh()
         lockScreen = LockScreenController(music: musicModel)
 
@@ -109,8 +145,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateHover() }
+        // Prueba: `--preview notch|full|lyrics|compact [segundos]` enseña esa vista con el cristal
+        // real (el modo --snapshot no puede dibujarlo) y sale. NOTCH_ART = portada.
+        if let i = CommandLine.arguments.firstIndex(of: "--preview"), i + 1 < CommandLine.arguments.count {
+            preview(CommandLine.arguments[i + 1], seconds: Double(CommandLine.arguments.dropFirst(i + 2).first ?? "") ?? 4)
+            return
+        }
+
+        desktopWidgets = DesktopWidgets(music: musicModel)
+        desk = DeskController(music: musicModel)
+        AutomationRelay.isEnabled = true
+        // Prueba: `--simular-rechazo` finge que macOS negó el permiso de Música, para ver el relevo.
+        if CommandLine.arguments.contains("--simular-rechazo") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [musicModel] in
+                MainActor.assumeIsolated { musicModel.needsPermission = true }
+            }
+        }
+        // Al salir de Configuración puede que ya esté dado el permiso de Música.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.bundleIdentifier == "com.apple.systempreferences" else { return }
+            MainActor.assumeIsolated {
+                guard let music = self?.musicModel, music.needsPermission else { return }
+                music.refresh()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    MainActor.assumeIsolated { AutomationRelay.tryNow(music) }
+                }
+            }
+        }
+
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .leftMouseDown]) { [weak self] event in
+            MainActor.assumeIsolated {
+                // Un clic en otra app suelta el notch que se abrió desde un widget.
+                if event.type == .leftMouseDown { self?.pinnedOpen = false }
+                self?.updateHover()
+            }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
             MainActor.assumeIsolated { self?.updateHover() }
@@ -118,7 +189,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Toques en los widgets de escritorio: `notchwidgets://nota`, `musica`, `calendario`, `sistema`.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        func openApp(_ id: String) {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                NSWorkspace.shared.openApplication(at: url, configuration: .init())
+            }
+        }
+        switch urls.first?.host {
+        case "nota":
+            setExpanded(true)
+            pinnedOpen = true
+            panel.makeKeyAndOrderFront(nil)
+            if let editor = Self.textView(in: panel.contentView) {
+                panel.makeFirstResponder(editor)
+                editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+            }
+        case "musica": musicModel.hasTrack ? musicModel.openInMusic() : musicModel.openMusic()
+        case "calendario": openApp("com.apple.iCal")
+        case "sistema": openApp("com.apple.ActivityMonitor")
+        default: break
+        }
+    }
+
+    private static func textView(in view: NSView?) -> NSTextView? {
+        guard let view else { return nil }
+        if let t = view as? NSTextView { return t }
+        for v in view.subviews { if let t = textView(in: v) { return t } }
+        return nil
+    }
+
+    /// Abrir NotchWidgets desde Aplicaciones (ya está corriendo) enseña la tienda.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        desk?.openShop()
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        desk?.store.save()
         WallpaperSwap.restoreIfNeeded(wait: true)
     }
 
@@ -145,9 +253,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
     }
 
-    /// Busca la pantalla con notch (o la principal) y coloca el panel arriba al centro.
+    /// Busca la pantalla con notch (o la del MacBook) y coloca el panel arriba al centro.
     private func layout() {
-        let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main ?? NSScreen.screens[0]
+        let screen = NSScreen.widgetScreen
         model.screen = screen
 
         if screen.safeAreaInsets.top > 0,
@@ -178,6 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateHover() {
         guard let screen = model.screen else { return }
         let p = NSEvent.mouseLocation
+        // Lo normal: notch cerrado y puntero lejos de arriba. Esto corre con cada movimiento.
+        if !model.isExpanded, pendingWork == nil, p.y < screen.frame.maxY - model.notchSize.height - 8 { return }
         let midX = screen.frame.midX, top = screen.frame.maxY + 2
 
         if !model.isExpanded {
@@ -191,6 +301,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let s = model.expandedSize
             let w = s.width + 40, h = s.height + 24
             let area = CGRect(x: midX - w / 2, y: top - h, width: w, height: h)
+            if pinnedOpen {
+                if area.contains(p) { pinnedOpen = false }
+                return
+            }
             schedule(!area.contains(p), delay: 0.18) { [weak self] in
                 guard let self, !area.contains(NSEvent.mouseLocation) else { return }
                 self.setExpanded(false)
@@ -232,11 +346,175 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
             musicModel.refresh()
+            AutomationRelay.tryNow(musicModel)
             musicModel.prepareLink()
         }
-        if !expanded { model.calendarMonthOffset = 0 } // al cerrar vuelve al mes actual
+        if !expanded { pinnedOpen = false; model.calendarMonthOffset = 0 } // al cerrar vuelve al mes actual
         model.isExpanded = expanded
         panel.ignoresMouseEvents = !expanded
+    }
+
+    private var previewWindow: NSWindow?
+    private var previewBack: NSWindow?
+
+    private func preview(_ mode: String, seconds: Double) {
+        let env = ProcessInfo.processInfo.environment
+        let img = env["NOTCH_ART"].flatMap { NSImage(contentsOfFile: $0) }
+        // Se pone un instante después: al abrir, la app lee el estado real de Música.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [musicModel] in
+            musicModel.title = "Canción de prueba"; musicModel.artist = "Artista"; musicModel.album = "Álbum"
+            musicModel.duration = 214; musicModel.isPlaying = true
+            musicModel.setPreviewPosition(41)
+            if let img { musicModel.setPreviewArtwork(img) }
+        }
+        // Un fondo propio detrás: se ve cómo refracta el cristal sin enseñar el escritorio.
+        let screenFrame = (model.screen ?? NSScreen.main)?.frame ?? .zero
+        let back = NSWindow(contentRect: screenFrame, styleMask: .borderless, backing: .buffered, defer: false)
+        back.isReleasedWhenClosed = false
+        back.level = NSWindow.Level(rawValue: panel.level.rawValue + 1)
+        let bg = env["NOTCH_BG"].flatMap { NSImage(contentsOfFile: $0) }
+        back.contentView = NSHostingView(rootView: Group {
+            if let bg { Image(nsImage: bg).resizable().aspectRatio(contentMode: .fill) }
+            else {
+                LinearGradient(stops: (0..<18).map { i in
+                    .init(color: i % 2 == 0 ? Color(red: 0.93, green: 0.55, blue: 0.42) : Color(red: 0.75, green: 0.28, blue: 0.22), location: Double(i) / 17)
+                }, startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }.ignoresSafeArea())
+        back.orderFrontRegardless()
+        previewBack = back
+        panel.level = NSWindow.Level(rawValue: panel.level.rawValue + 2)
+        panel.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { print("listo"); fflush(stdout) }
+        model.calendarMonthOffset = Int(env["NOTCH_MONTH"] ?? "") ?? 0
+        musicModel.extras.setPreview()
+        if mode == "desk" {
+            // Los widgets sin caja, con datos de prueba, sobre el fondo de prueba.
+            panel.orderOut(nil)
+            back.level = .floating
+            // `NOTCH_SET` elige el conjunto.
+            let set = DeskSet.all.first { $0.id == env["NOTCH_SET"] } ?? DeskSet.all[1]
+            desk = DeskController(music: musicModel, preview: set.items)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { MainActor.assumeIsolated { self.desk.raise(above: back) } }
+        } else if mode == "tienda-prueba" {
+            panel.orderOut(nil); back.orderOut(nil)
+            desk = DeskController(music: musicModel, preview: [])
+            Task { await self.desk.selfTest(); fflush(stdout); NSApp.terminate(nil) }
+        } else if mode == "memoria" {
+            panel.orderOut(nil); back.orderOut(nil)
+            memoryTest()
+        } else if mode == "hoja" {
+            // Todos los diseños a la vez, con el estilo de `NOTCH_THEME`.
+            panel.orderOut(nil)
+            back.contentView = NSHostingView(rootView: DeskSheet(src: DeskSources(music: musicModel, sample: true),
+                                                                 style: DeskTheme.all.first { $0.id == env["NOTCH_THEME"] }?.style ?? DeskStyle()))
+        } else if mode == "tienda" || mode == "editor" {
+            // La tienda (o el editor), con datos de prueba. `NOTCH_CAT` elige la categoría.
+            panel.orderOut(nil); back.orderOut(nil)
+            desk = DeskController(music: musicModel, preview: DeskSet.all[1].items)
+            desk.openShop(editing: mode == "editor" ? desk.store.items.first { $0.kind.rawValue == (env["NOTCH_KIND"] ?? "reloj") }?.id : nil)
+            desk.shopWindow?.setFrame(CGRect(x: screenFrame.midX - 560, y: screenFrame.midY - 370, width: 1120, height: 740), display: true)
+            desk.shopWindow?.level = back.level
+        } else if mode == "notch" {
+            setExpanded(true)
+        } else {
+            let screen = screenFrame.size
+            let ui = LockUIState()
+            ui.isFull = mode != "compact"; ui.showLyrics = mode == "lyrics"
+            if mode == "menu" { ui.menu = .main }
+            if mode == "playlists" { ui.menu = .playlists }
+            let art = AlbumArtModel()
+            if let img { art.setPreview(img) }
+            let lyrics = LyricsModel()
+            lyrics.setPreview("[00:36.00] Primera línea de la letra\n[00:40.00] Esta es la línea que suena\n[00:46.00] Y la que viene después")
+            let region = Backdrop.regions(in: screen).main
+            let motion = MotionPlayer()
+            let backdrop = BackdropView(region: region, screen: screen, scale: 2, player: motion.player,
+                                        mask: Backdrop.mask(screen: screen), shade: Backdrop.shade(screen: screen), dim: Backdrop.dim(screen: screen))
+            let still = img?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            backdrop.setStill(still, band: still.flatMap { Backdrop.blurBand($0, screen: screen) }, background: .black, animated: false)
+            backdrop.setVisible(ui.isFull); backdrop.setDimmed(ui.showLyrics)
+            let box = NSView(frame: CGRect(origin: .zero, size: region.size))
+            let host = LockHost(rootView: LockRootView(music: musicModel, lyrics: lyrics, art: art, ui: ui, motion: motion, screenSize: screen))
+            host.sizingOptions = []
+            for v in [backdrop, host] { v.frame = box.bounds; box.addSubview(v) }
+            let w = NSWindow(contentRect: CGRect(origin: NSScreen.main?.frame.origin ?? .zero, size: region.size),
+                             styleMask: .borderless, backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.isOpaque = false; w.backgroundColor = .clear
+            w.contentView = box
+            w.level = panel.level
+            w.setFrameOrigin(CGPoint(x: screenFrame.midX - region.width / 2, y: screenFrame.maxY - region.height))
+            w.orderFrontRegardless()
+            previewWindow = w
+            if mode == "clics" { clickTest(w, ui, art, size: region.size) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { NSApp.terminate(nil) }
+    }
+
+    /// Prueba (`--preview memoria 60`): cuánto ocupa la app sola, con widgets y con la tienda
+    /// abierta, minimizada y cerrada, y si al cerrarla se suelta de verdad.
+    private func memoryTest() {
+        func mb() -> String {
+            var info = task_vm_info_data_t(), n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / 4)
+            _ = withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) } }
+            return "\(info.phys_footprint >> 20) MB"
+        }
+        func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+        Task { @MainActor in
+            await wait(3); print("sin widgets:", mb())
+            desk = DeskController(music: musicModel, preview: [])
+            for i in DeskSet.all[1].items { desk.store.add(i) }
+            await wait(3); print("con 5 widgets:", mb())
+            for round in 1...3 {
+                desk.openShop(editing: nil)
+                await wait(3); print("tienda abierta (\(round)):", mb())
+                desk.openShop(editing: desk.store.items.first?.id)
+                await wait(2); print("  en el editor:", mb())
+                weak var w = desk.shopWindow
+                weak var v = w?.contentView
+                w?.miniaturize(nil)
+                await wait(2); print("  minimizada:", mb())
+                w?.deminiaturize(nil)
+                await wait(2)
+                w?.performClose(nil)
+                await wait(3); print("  cerrada:", mb(), "· ventana suelta: \(w == nil) · contenido suelto: \(v == nil)")
+            }
+            fflush(stdout); NSApp.terminate(nil)
+        }
+    }
+
+    /// Prueba (`--preview clics 9`): pulsa una sola vez la portada, grande y pequeña, con y sin
+    /// animación y con la ventana sin ser la activa (como en el bloqueo), y dice si cambió.
+    private func clickTest(_ w: NSWindow, _ ui: LockUIState, _ art: AlbumArtModel, size: CGSize) {
+        func click(_ p: CGPoint) {
+            for t in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let e = NSEvent.mouseEvent(with: t, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                              windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) { w.sendEvent(e) }
+            }
+        }
+        let was = UserDefaults.standard.object(forKey: LockUIState.prefersFullKey)
+        Task { @MainActor in
+            for animated in [false, true] {
+                if animated { art.setPreviewMotion() }
+                for full in [true, false] {
+                    ui.isFull = full
+                    try? await Task.sleep(for: .seconds(1))
+                    let key = w.isKeyWindow
+                    let p = CGPoint(x: size.width / 2 - (full ? 0 : 150), y: full ? size.height - 306 : size.height - 470)
+                    let e = NSEvent.mouseEvent(with: .leftMouseDown, location: p, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+                    for q in [p, CGPoint(x: size.width / 2 + (full ? 60 : 100), y: full ? 76 : size.height - 470)] {
+                        let v = w.contentView?.hitTest(q)
+                        print("  recibe el clic \(v.map { String(describing: type(of: $0)).prefix(60) } ?? "nadie"), acepta el primer clic: \(v?.acceptsFirstMouse(for: e) ?? false)")
+                    }
+                    click(p)
+                    try? await Task.sleep(for: .milliseconds(300))
+                    print("portada \(full ? "grande" : "pequeña"), animada \(animated), ventana activa \(key): \(ui.isFull != full ? "cambió" : "NO CAMBIÓ")")
+                }
+            }
+            if let was { UserDefaults.standard.set(was, forKey: LockUIState.prefersFullKey) } else { UserDefaults.standard.removeObject(forKey: LockUIState.prefersFullKey) }
+            fflush(stdout); NSApp.terminate(nil)
+        }
     }
 
     /// Prueba: abre y cierra el notch solo y guarda capturas de la zona del notch cada ~16 ms.
@@ -325,6 +603,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 extension AppDelegate: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
+        // Lo de los widgets va arriba y se rehace al abrirlo: así las marcas están al día.
+        for i in menu.items where i.tag == 4 { menu.removeItem(i) }
+        for (n, i) in ((desk?.menuItems() ?? []) + [.separator()]).enumerated() { i.tag = 4; menu.insertItem(i, at: n) }
         menu.item(withTag: 1)?.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.item(withTag: 2)?.state = LockScreenController.isEnabled ? .on : .off
         menu.item(withTag: 3)?.state = WallpaperSwap.isEnabled ? .on : .off

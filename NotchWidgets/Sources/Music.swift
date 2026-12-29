@@ -5,7 +5,7 @@ import os
 
 /// Estado de la app Música (Apple Music).
 /// - La info de la canción llega gratis por la notificación "com.apple.Music.playerInfo".
-/// - La portada, la posición y los controles usan AppleScript (macOS pide permiso una vez).
+/// - La portada, la posición y los controles usan Apple Events (macOS pide permiso una vez).
 @MainActor
 final class MusicModel: ObservableObject {
     @Published var title = ""
@@ -26,7 +26,9 @@ final class MusicModel: ObservableObject {
     @Published private(set) var artworkTrack = ""
     var trackKey: String { "\(title)|\(artist)|\(album)" }
     @Published var duration: Double = 0
-    @Published var needsPermission = false
+    @Published var needsPermission = false {
+        didSet { if needsPermission, !oldValue { AutomationRelay.denied(self) } }
+    }
 
     /// Posición conocida y cuándo se midió, para calcular el avance sin preguntar cada segundo.
     private var basePosition: Double = 0
@@ -60,7 +62,6 @@ final class MusicModel: ObservableObject {
         observers.append(ImmediateObserver("com.apple.Music.playerInfo") { [weak self] info in
             self?.handle(info)
         })
-        Self.queue.async { Self.warmUp() }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -105,45 +106,42 @@ final class MusicModel: ObservableObject {
         setArtwork(nil, album: "", track: "")
     }
 
-    // MARK: - AppleScript
-
-    private nonisolated static let refreshScript = """
-    tell application "Music"
-        if player state is stopped then return "stopped"
-        set t to current track
-        return (player state as text) & linefeed & (name of t) & linefeed & (artist of t) & linefeed & (album of t) & linefeed & ((duration of t) as text) & linefeed & ((player position) as text) & linefeed & (album artist of t)
-    end tell
-    """
+    // MARK: - Lectura directa
 
     /// Lee el estado completo. Solo si Música ya está abierta (para no abrirla).
-    /// AppleScript corre en una cola aparte: así nunca frena las animaciones.
+    /// Va por una cola aparte: así nunca frena las animaciones.
     func refresh() {
+        guard !isPreview else { return }
         guard isMusicRunning else { clear(); return }
-        let asked = Date()
         let generation = infoGeneration
-        runAsync(Self.refreshScript) { [weak self] desc in
-            guard let self, let result = desc?.stringValue else { return }
-            // Llegó un aviso mientras se leía: estos datos pueden ser de la canción anterior
-            // (el aviso ya pidió otra lectura).
-            guard generation == self.infoGeneration else { return }
-            if result == "stopped" { self.clear(); return }
-            let parts = result.components(separatedBy: "\n")
-            guard parts.count >= 6 else { return }
-            let playing = parts[0] == "playing"
+        MusicEvents.reading.async {
+            let r = MusicEvents.now(), at = Date()
+            DispatchQueue.main.async { MainActor.assumeIsolated { [weak self] in self?.apply(r, at: at, generation: generation) } }
+        }
+    }
+
+    private func apply(_ r: MusicEvents.Reading, at: Date, generation: Int) {
+        // -1743: el usuario no ha dado permiso de Automatización.
+        var needs = false
+        if case .failed(let code) = r { needs = code == -1743 }
+        if needsPermission != needs { needsPermission = needs }
+        // Llegó un aviso mientras se leía: estos datos pueden ser de la canción anterior
+        // (el aviso ya pidió otra lectura).
+        guard generation == infoGeneration else { return }
+        switch r {
+        case .failed: return
+        case .stopped: clear()
+        case .track(let n):
             // Solo publica lo que cambió (cada publicación redibuja las vistas).
-            if self.isPlaying != playing { self.isPlaying = playing }
-            if self.title != parts[1] { self.title = parts[1] }
-            if self.artist != parts[2] { self.artist = parts[2] }
-            if self.album != parts[3] { self.album = parts[3] }
-            let d = Self.number(parts[4])
-            if abs(self.duration - d) > 0.01 { self.duration = d }
-            // La posición se midió cuando se hizo la pregunta.
-            if asked > self.lastSeek {
-                self.basePosition = Self.number(parts[5]); self.baseDate = asked
-            }
-            let aa = parts.count > 6 ? parts[6] : ""
-            if self.albumArtist != aa { self.albumArtist = aa }
-            self.loadArtworkIfNeeded()
+            if isPlaying != n.isPlaying { isPlaying = n.isPlaying }
+            if title != n.title { title = n.title }
+            if artist != n.artist { artist = n.artist }
+            if album != n.album { album = n.album }
+            if abs(duration - n.duration) > 0.01 { duration = n.duration }
+            // Una lectura de antes del último salto traería la posición vieja.
+            if at.timeIntervalSince(lastSeek) > 0.15 { basePosition = n.position; baseDate = at }
+            if albumArtist != n.albumArtist { albumArtist = n.albumArtist }
+            loadArtworkIfNeeded()
         }
     }
 
@@ -298,7 +296,7 @@ final class MusicModel: ObservableObject {
 
     private nonisolated static let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.urlCache = URLCache(memoryCapacity: 8 << 20, diskCapacity: 80 << 20)
+        c.urlCache = URLCache(memoryCapacity: 0, diskCapacity: 80 << 20)
         c.requestCachePolicy = .returnCacheDataElseLoad
         c.timeoutIntervalForRequest = 8
         return URLSession(configuration: c)
@@ -509,16 +507,17 @@ final class MusicModel: ObservableObject {
         return ciContext.createCGImage(ci, from: ci.extent)
     }
 
-    private nonisolated static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    /// En la CPU: para 48 px tarda lo mismo, y no hace falta arrancar la gráfica (varios MB).
+    private nonisolated static let ciContext = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
 
-    func playPause() { control(.playPause); isPlayingToggledLocally() }
+    func playPause() { control(.playPause); if !needsPermission { isPlayingToggledLocally() } }
     func next() { control(.next); restartLocally() }
     func previous() { control(.previous); restartLocally() }
 
     /// Siguiente o anterior (que, pasados unos segundos, vuelve al inicio): la barra vuelve a
     /// cero al instante, sin esperar a que Música avise.
     private func restartLocally() {
-        guard isMusicRunning else { return }
+        guard isMusicRunning, !needsPermission else { return }
         lastSeek = Date()
         objectWillChange.send()
         basePosition = 0; baseDate = Date()
@@ -531,6 +530,8 @@ final class MusicModel: ObservableObject {
     }
 
     /// Solo para el modo de prueba (--snapshot).
+    /// Con datos de prueba no se lee la canción real.
+    var isPreview = false
     func setPreviewPosition(_ seconds: Double) { basePosition = seconds; baseDate = Date() }
 
     /// Salta a un segundo de la canción (al tocar una línea de la letra).
@@ -588,6 +589,18 @@ final class MusicModel: ObservableObject {
         }
     }
 
+    /// Favorita, aleatorio, repetir, volumen, playlists y AirPlay.
+    let extras = MusicExtras()
+
+    /// Para MusicExtras: ejecuta un AppleScript en la misma cola y devuelve su texto y el error.
+    nonisolated static func script(_ source: String, cache: Bool = true, then done: @escaping @MainActor (String?, Int?) -> Void) {
+        queue.async {
+            let (r, code) = execute(source, cache: cache)
+            let text = r?.stringValue
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(text, code) } }
+        }
+    }
+
     // MARK: - Cola de AppleScript
 
     /// Todas las llamadas de AppleScript pasan por esta única cola, una a la vez.
@@ -609,35 +622,6 @@ final class MusicModel: ObservableObject {
         let result = script?.executeAndReturnError(&error)
         if let code = error?[NSAppleScript.errorNumber] as? Int { return (nil, code) }
         return (result, nil)
-    }
-
-    /// Compila de antemano los scripts que más se usan, para que el primer toque ya sea rápido.
-    private nonisolated static func warmUp() {
-        for source in [refreshScript] {
-            if compiled[source] == nil, let s = NSAppleScript(source: source), s.compileAndReturnError(nil) {
-                compiled[source] = s
-            }
-        }
-    }
-
-    private func runAsync(_ source: String, cache: Bool = true, then done: @escaping @MainActor (NSAppleEventDescriptor?) -> Void) {
-        Self.queue.async {
-            let (result, code) = Self.execute(source, cache: cache)
-            nonisolated(unsafe) let r = result
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    // -1743: el usuario no ha dado permiso de Automatización.
-                    let needs = code == -1743
-                    if self.needsPermission != needs { self.needsPermission = needs }
-                    done(r)
-                }
-            }
-        }
-    }
-
-    /// AppleScript usa la coma decimal del idioma del sistema ("245,3").
-    private static func number(_ s: String) -> Double {
-        Double(s.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces)) ?? 0
     }
 }
 

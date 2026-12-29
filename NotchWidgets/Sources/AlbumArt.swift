@@ -56,6 +56,7 @@ final class AlbumArtModel: ObservableObject {
     }
 
     /// Solo para el modo de prueba (--snapshot).
+    func setPreviewMotion() { motion = URL(string: "file:///dev/null") }
     func setPreview(_ image: NSImage?) { hiRes = image }
 
     func clear() {
@@ -80,7 +81,7 @@ final class AlbumArtModel: ObservableObject {
     /// Descargas con caché en disco (portadas, página del álbum y cuadro de la animación).
     nonisolated static let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.urlCache = URLCache(memoryCapacity: 2 << 20, diskCapacity: 150 << 20,
+        c.urlCache = URLCache(memoryCapacity: 0, diskCapacity: 150 << 20,
                               directory: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
                                 .appendingPathComponent("local.notchwidgets/hires"))
         c.timeoutIntervalForRequest = 12
@@ -328,7 +329,16 @@ final class AlbumArtModel: ObservableObject {
 /// y abrir o cerrar la letra no vuelve a cargar el video.
 @MainActor
 final class MotionPlayer: ObservableObject {
-    let player = AVQueuePlayer()
+    /// Se crea al bloquear por primera vez: hasta entonces no se carga nada de video.
+    private(set) lazy var player: AVQueuePlayer = {
+        let p = AVQueuePlayer()
+        p.isMuted = true
+        p.preventsDisplaySleepDuringVideoPlayback = false
+        p.automaticallyWaitsToMinimizeStalling = true
+        hasPlayer = true
+        return p
+    }()
+    private var hasPlayer = false
     /// true cuando ya hay imagen del video para mostrar.
     @Published private(set) var isReady = false
     private(set) var url: URL?
@@ -362,12 +372,6 @@ final class MotionPlayer: ObservableObject {
     private var bandBusy = false
     private nonisolated static let bandQueue = DispatchQueue(label: "notchwidgets.band", qos: .userInteractive)
 
-    init() {
-        player.isMuted = true
-        player.preventsDisplaySleepDuringVideoPlayback = false
-        player.automaticallyWaitsToMinimizeStalling = true
-    }
-
     /// Cambia de video. Si ya se ve uno, primero se desvanece (0,45 s) y luego se cambia:
     /// así nunca se corta de golpe a negro.
     func set(url newURL: URL?) {
@@ -392,7 +396,7 @@ final class MotionPlayer: ObservableObject {
         statusObservation = nil
         looper?.disableLooping()
         looper = nil
-        player.removeAllItems()
+        if hasPlayer { player.removeAllItems() }
         outputs = [:]
         updateBandTimer()
         guard let newURL else { return }
@@ -418,7 +422,7 @@ final class MotionPlayer: ObservableObject {
 
     func setPlaying(_ on: Bool) {
         wantsPlay = on
-        if on { player.play() } else { player.pause() }
+        if on { player.play() } else if hasPlayer { player.pause() }
         updateBandTimer()
     }
 
@@ -509,6 +513,10 @@ struct MotionArtworkView: NSViewRepresentable {
             layer?.addSublayer(content)
         }
         required init?(coder: NSCoder) { fatalError() }
+
+        /// Solo dibuja: el clic es del botón que la contiene. Si lo recibiera esta vista, macOS
+        /// gastaría el primero en activar la ventana y harían falta dos.
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func layout() {
             super.layout()

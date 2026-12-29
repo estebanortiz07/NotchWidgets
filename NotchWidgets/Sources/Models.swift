@@ -17,7 +17,15 @@ final class NotchModel: ObservableObject {
     var expandedSize: CGSize { CGSize(width: 760, height: notchSize.height + 172) }
 
     /// La ventana es fija y lo bastante grande para el estado abierto.
-    var windowSize: CGSize { CGSize(width: expandedSize.width + 80, height: expandedSize.height + 20) }
+    var windowSize: CGSize { CGSize(width: expandedSize.width + 80, height: expandedSize.height + 60) }
+}
+
+/// Devuelve a macOS la memoria que quedó libre después de soltar algo grande (la tienda, las
+/// portadas del bloqueo): si no, el sistema la sigue contando como de la app.
+enum Memory {
+    static func giveBack(after seconds: Double = 1.5) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds) { malloc_zone_pressure_relief(nil, 0) }
+    }
 }
 
 struct BatteryInfo: Equatable {
@@ -51,5 +59,19 @@ struct BatteryInfo: Equatable {
         case ..<88: return "battery.75percent"
         default: return "battery.100percent"
         }
+    }
+}
+
+extension NSScreen {
+    /// Dónde va el notch: la pantalla que lo tiene; si no (p. ej. una resolución que deja el notch
+    /// fuera), la integrada del MacBook; y si no hay, la principal. Así no salta a un monitor
+    /// externo solo porque tenga la ventana activa.
+    static var widgetScreen: NSScreen {
+        screens.first { $0.safeAreaInsets.top > 0 }
+            ?? screens.first {
+                guard let id = $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+                return CGDisplayIsBuiltin(id.uint32Value) != 0
+            }
+            ?? main ?? screens[0]
     }
 }

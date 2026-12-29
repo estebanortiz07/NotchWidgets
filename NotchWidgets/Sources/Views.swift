@@ -57,10 +57,8 @@ struct NotchRootView: View {
     var body: some View {
         let open = model.isExpanded
         ZStack(alignment: .top) {
-            NotchShape(topRadius: topRadius, bottomRadius: bottomRadius)
-                .fill(.black)
-                .frame(width: size.width + topRadius * 2, height: size.height)
-                .shadow(color: .black.opacity(open ? 0.45 : 0), radius: 12, y: 4)
+            NotchBackground(open: open, size: size, topRadius: topRadius, bottomRadius: bottomRadius,
+                            notchSize: model.notchSize, hasNotch: model.hasNotch)
 
             ZStack(alignment: .top) {
                 // El contenido abierto vive siempre (no se crea ni se destruye en cada apertura,
@@ -135,7 +133,7 @@ struct HeaderRow: View {
             Text(Date.now, format: .dateTime.weekday(.wide).day().month(.wide))
                 .textCase(.uppercase)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.65))
+                .foregroundStyle(.white.opacity(0.8))
             Spacer(minLength: notchWidth)
             if let battery {
                 HStack(spacing: 5) {
@@ -158,27 +156,22 @@ struct Card<Content: View>: View {
     var background: AnyView? = nil
     @ViewBuilder var content: Content
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
         content
             .padding(12)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-                if let background {
-                    background.clipShape(shape)
-                } else {
-                    shape.fill(.white.opacity(0.08))
-                }
-            }
+            .background { if let background { background.clipShape(shape) } }
+            .glassInset(in: shape, fill: background == nil ? 0.07 : 0)
     }
 }
 
-/// Fondo de la tarjeta de música: la portada muy desenfocada y oscurecida (como el reproductor
-/// del iPhone), con fundido al cambiar de canción. Sin portada, el gris de siempre.
+/// Fondo de la tarjeta de música: un toque de la portada muy desenfocada, casi transparente
+/// arriba, con fundido al cambiar de canción. Sin portada, el gris de siempre.
 struct ArtBackdrop: View {
     @ObservedObject var music: MusicModel
     var body: some View {
         ZStack {
-            Color.white.opacity(0.08)
+            Color.white.opacity(0.07)
             if let blur = music.artworkBlur {
                 // Color.clear fija el tamaño a la tarjeta; la imagen la llena sin desbordarla.
                 Color.clear
@@ -186,17 +179,16 @@ struct ArtBackdrop: View {
                         Image(nsImage: blur).resizable().interpolation(.medium).aspectRatio(contentMode: .fill)
                             .saturation(1.3)
                     }
-                    .overlay {
-                        LinearGradient(colors: [.black.opacity(0.42), .black.opacity(0.68)],
-                                       startPoint: .top, endPoint: .bottom)
-                    }
+                    .overlay(Color.black.opacity(0.35))
                     .clipped()
+                    // Aparece poco a poco al bajar, para no cortar el degradado del panel.
+                    .mask(LinearGradient(colors: [.black.opacity(0.10), .black.opacity(0.42)],
+                                         startPoint: .top, endPoint: .bottom))
                 .id(music.artworkID)
                 .transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.35), value: music.artworkID)
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.06), lineWidth: 0.5))
     }
 }
 
@@ -253,7 +245,7 @@ struct CalendarCard: View {
                         Text(shownMonth, format: .dateTime.month(.wide).year())
                             .textCase(.uppercase)
                             .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(isCurrentMonth ? .red : .white)
+                            .foregroundStyle(.white.opacity(isCurrentMonth ? 1 : 0.7))
                             .contentTransition(.numericText())
                     }
                     .buttonStyle(.plain)
@@ -261,7 +253,7 @@ struct CalendarCard: View {
                     Spacer(minLength: 0)
                     if !isCurrentMonth {
                         Button("Hoy") { model.calendarMonthOffset = 0 }
-                            .buttonStyle(PillButton(selected: true, tint: .red))
+                            .buttonStyle(PillButton(selected: true))
                     }
                     Button { model.calendarMonthOffset -= 1 } label: { Image(systemName: "chevron.left") }
                         .buttonStyle(PillButton(selected: false))
@@ -280,7 +272,8 @@ struct CalendarCard: View {
                             .font(.system(size: 9, weight: day == today ? .bold : .regular))
                             .monospacedDigit()
                             .frame(width: 15, height: 13)
-                            .background(Circle().fill(day == today ? Color.red : .clear).frame(width: 15, height: 15))
+                            .foregroundStyle(day == today ? .black : .white)
+                            .background(Circle().fill(day == today ? Color.white.opacity(0.92) : .clear).frame(width: 16, height: 16))
                     }
                 }
                 Spacer(minLength: 0)
@@ -291,13 +284,12 @@ struct CalendarCard: View {
 
 struct PillButton: ButtonStyle {
     var selected: Bool
-    var tint: Color = .white
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 10, weight: .semibold))
             .frame(minWidth: 26, minHeight: 18)
             .padding(.horizontal, 4)
-            .background(Capsule().fill(tint.opacity(selected ? 0.3 : 0.1)))
+            .glassInset(in: Capsule(), fill: selected ? 0.24 : 0.08)
             .opacity(configuration.isPressed ? 0.6 : 1)
             .contentShape(Capsule())
     }
@@ -323,7 +315,7 @@ struct NoteCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label("Nota rápida", systemImage: "note.text")
                     .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.yellow)
+                    .foregroundStyle(.white.opacity(0.85))
                 ZStack(alignment: .topLeading) {
                     if note.isEmpty {
                         Text("Escribe algo…")
@@ -402,6 +394,9 @@ struct ProgressTrack: NSViewRepresentable {
             }
         }
         required init?(coder: NSCoder) { fatalError() }
+
+        /// Solo dibuja: los clics son de la barra que la contiene (así vale el primero).
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         /// Dónde debería ir ahora según el último punto de partida.
         private var expected: Double {
@@ -554,12 +549,12 @@ struct MusicCard: View {
         Card(background: AnyView(ArtBackdrop(music: music))) {
             if music.needsPermission {
                 VStack(spacing: 8) {
-                    Image(systemName: "lock.fill").foregroundStyle(.pink)
+                    Image(systemName: "lock.fill").foregroundStyle(.white.opacity(0.8))
                     Text("Permite que NotchWidgets controle Música")
                         .font(.system(size: 11, weight: .medium))
                         .multilineTextAlignment(.center)
                     Button("Abrir Configuración") { music.openPrivacySettings() }
-                        .buttonStyle(PillButton(selected: true, tint: .pink))
+                        .buttonStyle(PillButton(selected: true))
                 }
             } else if music.hasTrack {
                 playing
@@ -567,14 +562,14 @@ struct MusicCard: View {
                 VStack(spacing: 8) {
                     Image(systemName: "music.note")
                         .font(.system(size: 26))
-                        .foregroundStyle(.pink)
+                        .foregroundStyle(.white.opacity(0.8))
                     Text("No suena nada")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white.opacity(0.6))
                     Button(music.isMusicRunning ? "Reproducir" : "Abrir Música") {
                         music.isMusicRunning ? music.playPause() : music.openMusic()
                     }
-                    .buttonStyle(PillButton(selected: true, tint: .pink))
+                    .buttonStyle(PillButton(selected: true))
                 }
             }
         }
@@ -673,6 +668,8 @@ struct SeekBar: View {
     var labelSize: CGFloat = 11
     var labelOpacity: Double = 0.6
     var spacing: CGFloat = 4
+    /// Los tiempos a los lados de la barra, en vez de debajo.
+    var inline = false
     /// false si no se ve (notch cerrado): no se redibuja.
     var isActive = true
 
@@ -685,43 +682,57 @@ struct SeekBar: View {
         let playing = music.isPlaying && isActive
         TimelineView(.periodic(from: Self.nextSecond(music), by: playing ? 1 : 3600)) { ctx in
             let pos = scrub.map { $0 * music.duration } ?? music.position(at: ctx.date)
-            VStack(spacing: spacing) {
-                GeometryReader { geo in
-                    let w = max(geo.size.width, 1)
-                    let now = scrub.map { $0 * music.duration } ?? music.position()
-                    ProgressTrack(fraction: music.duration > 0 ? min(max(now / music.duration, 0), 1) : 0,
-                                  rate: music.duration > 0 ? 1 / music.duration : 0,
-                                  playing: playing && scrub == nil,
-                                  trackOpacity: trackOpacity)
-                    .frame(height: scrub == nil ? barHeight : barHeight * 1.8)
-                    .frame(maxHeight: .infinity)          // centrada en una zona más alta, fácil de tocar
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                            .updating($scrub) { value, state, _ in
-                                state = min(max(value.location.x / w, 0), 1)
-                            }
-                            .onEnded { value in
-                                guard music.duration > 0 else { return }
-                                let f = min(max(value.location.x / w, 0), 1)
-                                music.seek(to: f * music.duration)
-                            }
-                    )
-                    .animation(.easeOut(duration: 0.15), value: scrub == nil)
+            Group {
+                if inline {
+                    HStack(spacing: 9) {
+                        Text(Self.time(pos))
+                        bar(playing)
+                        Text("-" + Self.time(max(0, music.duration - pos)))
+                    }
+                } else {
+                    VStack(spacing: spacing) {
+                        bar(playing)
+                        HStack {
+                            Text(Self.time(pos))
+                            Spacer()
+                            Text("-" + Self.time(max(0, music.duration - pos)))
+                        }
+                    }
                 }
-                .frame(height: max(barHeight * 3.2, 14))
-                .padding(.vertical, -(max(barHeight * 3.2, 14) - barHeight) / 2 + 1)
-                HStack {
-                    Text(Self.time(pos))
-                    Spacer()
-                    Text("-" + Self.time(max(0, music.duration - pos)))
-                }
-                .font(.system(size: labelSize, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(.white.opacity(labelOpacity))
             }
+            .font(.system(size: labelSize, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(.white.opacity(labelOpacity))
         }
         .help("Haz clic o arrastra para adelantar")
+    }
+
+    private func bar(_ playing: Bool) -> some View {
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            let now = scrub.map { $0 * music.duration } ?? music.position()
+            ProgressTrack(fraction: music.duration > 0 ? min(max(now / music.duration, 0), 1) : 0,
+                          rate: music.duration > 0 ? 1 / music.duration : 0,
+                          playing: playing && scrub == nil,
+                          trackOpacity: trackOpacity)
+            .frame(height: scrub == nil ? barHeight : barHeight * 1.8)
+            .frame(maxHeight: .infinity)          // centrada en una zona más alta, fácil de tocar
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                    .updating($scrub) { value, state, _ in
+                        state = min(max(value.location.x / w, 0), 1)
+                    }
+                    .onEnded { value in
+                        guard music.duration > 0 else { return }
+                        let f = min(max(value.location.x / w, 0), 1)
+                        music.seek(to: f * music.duration)
+                    }
+            )
+            .animation(.easeOut(duration: 0.15), value: scrub == nil)
+        }
+        .frame(height: max(barHeight * 3.2, 14))
+        .padding(.vertical, -(max(barHeight * 3.2, 14) - barHeight) / 2 + 1)
     }
 
     /// El próximo instante en que la canción cambia de segundo (un poco después, para no

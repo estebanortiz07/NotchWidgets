@@ -12,6 +12,9 @@ enum MusicEvents {
     /// Portadas (pueden tardar si Música la está descargando).
     static let artwork = DispatchQueue(label: "notchwidgets.artwork", qos: .userInitiated)
 
+    /// Favorita, aleatorio, repetir y volumen.
+    static let extras = DispatchQueue(label: "notchwidgets.extras", qos: .userInitiated)
+
     enum Command: String { case playPause = "PlPs", next = "Next", previous = "Prev" }
 
     static func code(_ s: String) -> FourCharCode { s.utf8.reduce(0) { ($0 << 8) | FourCharCode($1) } }
@@ -62,12 +65,68 @@ enum MusicEvents {
         return perform(e, wait: true).1
     }
 
+    // MARK: - Lo que suena
+
+    /// Lecturas de lo que suena (ver MusicModel.refresh).
+    static let reading = DispatchQueue(label: "notchwidgets.reading", qos: .userInitiated)
+
+    struct Now {
+        var isPlaying = false, title = "", artist = "", album = "", albumArtist = ""
+        var duration = 0.0, position = 0.0
+    }
+    enum Reading { case stopped, track(Now), failed(Int?) }
+
+    /// Estado, canción y posición, con una pregunta corta por dato: sin compilar ni interpretar
+    /// AppleScript, y sin cargarlo en memoria.
+    static func now() -> Reading {
+        let app = NSAppleEventDescriptor.null(), track = property("pTrk", of: .null())
+        let (reply, error) = perform(getting(property("pPlS", of: app)), wait: true)
+        guard let state = reply?.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.enumCodeValue else { return .failed(error) }
+        if state == code("kPSS") { return .stopped }
+        guard let title = get(property("pnam", of: track))?.stringValue else { return .failed(nil) }
+        func text(_ p: String) -> String { get(property(p, of: track))?.stringValue ?? "" }
+        var n = Now(isPlaying: state == code("kPSP"), title: title, artist: text("pArt"), album: text("pAlb"), albumArtist: text("pAlA"))
+        n.duration = get(property("pDur", of: track))?.doubleValue ?? 0
+        // La posición, al final: es lo único que cambia mientras se pregunta.
+        guard let p = get(property("pPos", of: app)) else { return .failed(nil) }
+        n.position = p.doubleValue
+        return .track(n)
+    }
+
+    // MARK: - Favorita, aleatorio, repetir y volumen (ver MusicExtras)
+
+    struct State { var favorited, disliked, shuffle: Bool?; var repeatCode: String?; var volume: Double? }
+
+    static func state() -> State {
+        let track = property("pTrk", of: .null()), app = NSAppleEventDescriptor.null()
+        func bool(_ p: String, _ o: NSAppleEventDescriptor) -> Bool? { get(property(p, of: o))?.booleanValue }
+        let rep = get(property("pRpt", of: app))?.enumCodeValue
+        return State(favorited: bool("pLov", track), disliked: bool("pHat", track), shuffle: bool("pShE", app),
+                     repeatCode: rep.map { c in String(decoding: [24, 16, 8, 0].map { UInt8((c >> $0) & 0xFF) }, as: UTF8.self) },
+                     volume: get(property("pVol", of: app)).map { Double($0.int32Value) / 100 })
+    }
+
+    /// Cambia un ajuste de Música o de la canción actual. Espera la respuesta, para saber si lo aceptó.
+    @discardableResult
+    static func set(_ prop: String, ofTrack: Bool, _ value: NSAppleEventDescriptor) -> Int? {
+        let e = event("core", "setd")
+        e.setParam(property(prop, of: ofTrack ? property("pTrk", of: .null()) : .null()), forKeyword: AEKeyword(keyDirectObject))
+        e.setParam(value, forKeyword: code("data"))
+        let error = perform(e, wait: true).1
+        if let error { Shared.log.notice("Música rechazó \(prop, privacy: .public): \(error)") }
+        return error
+    }
+
     // MARK: - Piezas
 
     private static func get(_ spec: NSAppleEventDescriptor) -> NSAppleEventDescriptor? {
+        perform(getting(spec), wait: true).0?.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))
+    }
+
+    private static func getting(_ spec: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
         let e = event("core", "getd")
         e.setParam(spec, forKeyword: AEKeyword(keyDirectObject))
-        return perform(e, wait: true).0?.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))
+        return e
     }
 
     private static func property(_ prop: String, of container: NSAppleEventDescriptor) -> NSAppleEventDescriptor {
