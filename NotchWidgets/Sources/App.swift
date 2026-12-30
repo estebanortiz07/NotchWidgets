@@ -114,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lockScreen: LockScreenController!
     private var desktopWidgets: DesktopWidgets!
     private var desk: DeskController!
+    private var remoto: ControlRemoto!
     /// Abierto desde un widget de escritorio: no se cierra hasta que el ratón entre y salga, o se
     /// haga clic en otro sitio.
     private var pinnedOpen = false
@@ -154,6 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         desktopWidgets = DesktopWidgets(music: musicModel)
         desk = DeskController(music: musicModel)
+        remoto = ControlRemoto(music: musicModel)
         AutomationRelay.isEnabled = true
         // Prueba: `--simular-rechazo` finge que macOS negó el permiso de Música, para ver el relevo.
         if CommandLine.arguments.contains("--simular-rechazo") {
@@ -573,6 +575,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cover.target = self
         cover.tag = 3
         menu.addItem(cover)
+        let remote = NSMenuItem(title: "Control desde el iPad", action: #selector(toggleRemote), keyEquivalent: "")
+        remote.target = self
+        remote.tag = 5
+        menu.addItem(remote)
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Salir", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -582,6 +588,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WallpaperSwap.isEnabled.toggle()
         if !WallpaperSwap.isEnabled { WallpaperSwap.restoreIfNeeded() }
     }
+
+    @objc private func toggleRemote() { remoto?.alternar() }
 
     @objc private func toggleLockScreen() {
         LockScreenController.isEnabled.toggle()
@@ -609,6 +617,8 @@ extension AppDelegate: NSMenuDelegate {
         menu.item(withTag: 1)?.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.item(withTag: 2)?.state = LockScreenController.isEnabled ? .on : .off
         menu.item(withTag: 3)?.state = WallpaperSwap.isEnabled ? .on : .off
+        menu.item(withTag: 5)?.state = ControlRemoto.isEnabled ? .on : .off
+        menu.item(withTag: 5)?.title = remoto?.titulo ?? "Control desde el iPad"
     }
 }
 

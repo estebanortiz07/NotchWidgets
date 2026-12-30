@@ -181,6 +181,10 @@ final class MusicExtras: ObservableObject {
         }
     }
 
+    func play(playlist name: String) {
+        run("tell application \"Music\" to play user playlist \(Self.quoted(name))", ok: "Suena \(name)")
+    }
+
     func loadAirPlay() {
         guard canAsk else { return }
         MusicModel.script("""

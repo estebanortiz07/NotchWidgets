@@ -14,6 +14,8 @@
   <key>NSAppleEventsUsageDescription</key><string>NotchWidgets muestra la canción que suena en Música y te deja pausarla o cambiarla desde el notch.</string>
   <key>NSCalendarsFullAccessUsageDescription</key><string>NotchWidgets muestra tus eventos de hoy en el widget Agenda del escritorio.</string>
   <key>NSRemindersFullAccessUsageDescription</key><string>NotchWidgets muestra tus recordatorios de hoy en el widget Agenda del escritorio.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>NotchWidgets deja que tu iPad controle la música de este Mac por el wifi.</string>
+  <key>NSBonjourServices</key><array><string>_notchcontrol._tcp</string></array>
   <key>NSHighResolutionCapable</key><true/>
   <key>NWAppGroup</key><string>$(NW_APP_GROUP)</string>
   <key>CFBundleURLTypes</key>
